@@ -21,7 +21,9 @@ from cam.domain import (
     ToolBoundaryMode, ToolShape, ToolpathTransformationAction)
 from cam.errors import InvalidDataError
 from cam.engine.cutters import CylindricalCutter, SphericalCutter, ToroidalCutter
+from cam.engine.exporters.GCode.GRBL import GRBL
 from cam.engine.exporters.GCode.LinuxCNC import LinuxCNC
+from cam.engine.exporters.GCode.Marlin import Marlin
 from cam.engine.exporters.STLExporter import STLExporter
 from cam.engine.generators.DropCutter import DropCutter
 from cam.engine.generators.EngraveCutter import EngraveCutter
@@ -37,9 +39,17 @@ from cam.engine.toolpath import Filters as tp_filters
 from cam.engine.toolpath import MotionGrid
 from cam.engine.toolpath.MotionGrid import GridDirection, MillingStyle
 from cam.engine.toolpath.SupportGrid import get_support_distributed, get_support_grid
+from cam.model_cache import load_cached_model
 
 
 _log = get_logger("executor")
+
+GCODE_GENERATORS = {
+    GCodeDialect.LINUXCNC: (LinuxCNC, ".ngc"),
+    GCodeDialect.GRBL: (GRBL, ".nc"),
+    GCodeDialect.MARLIN: (Marlin, ".gcode"),
+}
+GCODE_EXTENSIONS = {dialect: extension for dialect, (_, extension) in GCODE_GENERATORS.items()}
 
 
 class ProgressReporter:
@@ -138,10 +148,15 @@ def _values_or_repeat_last(input_values, default=0):
 
 
 def _import_model_from_location(location):
-    detected = detect_file_type(location, quiet=True)
-    if detected is None:
-        raise InvalidDataError("Unsupported model file: {}".format(location))
-    return detected.importer(detected.uri)
+    def load():
+        detected = detect_file_type(location, quiet=True)
+        if detected is None:
+            raise InvalidDataError("Unsupported model file: {}".format(location))
+        return detected.importer(detected.uri)
+
+    if "://" in str(location):
+        return load()
+    return load_cached_model(location, load)
 
 
 def _resolve_support_bridges(ctx, source, progress):
@@ -638,26 +653,46 @@ def run_export(ctx, export_name, progress=None):
         raise InvalidDataError("Unknown export: {}".format(export_name))
     fmt = export_def.format
     if fmt.type == FormatType.GCODE:
-        if fmt.dialect != GCodeDialect.LINUXCNC:
+        generator_entry = GCODE_GENERATORS.get(fmt.dialect)
+        if generator_entry is None:
             raise InvalidDataError("Unsupported GCode dialect: {}".format(fmt.dialect))
-        if export_def.source.type != "toolpath":
-            raise InvalidDataError("GCode export requires a 'toolpath' source")
+        generator_class, extension = generator_entry
+        if export_def.source.type not in ("toolpath", "program"):
+            raise InvalidDataError(
+                "GCode export requires a 'toolpath' or 'program' source")
         export_filters = []
         if fmt.export_settings:
             settings = ctx.project.export_settings.get(fmt.export_settings)
             if settings is None:
                 raise InvalidDataError("Unknown export settings: {}".format(fmt.export_settings))
             export_filters = build_export_filters(settings)
+        steps = []
+        for item in export_def.source.items:
+            if export_def.source.type == "toolpath":
+                steps.append(("toolpath", item))
+                continue
+            program = ctx.project.programs.get(item)
+            if program is None:
+                raise InvalidDataError("Unknown program: {}".format(item))
+            if not program.items:
+                raise InvalidDataError("Program '{}' has no toolpaths".format(item))
+            if program.comment:
+                steps.append(("comment", program.comment))
+            for toolpath_name in program.items:
+                steps.append(("toolpath", toolpath_name))
         stream = io.StringIO()
-        generator = LinuxCNC(stream, comment=fmt.comment or None)
+        generator = generator_class(stream, comment=fmt.comment or None)
         if export_filters:
             generator.add_filters(export_filters)
-        for toolpath_name in export_def.source.items:
-            progress(text="Preparing toolpath '{}'".format(toolpath_name), percent=0)
-            toolpath = resolve_toolpath(ctx, toolpath_name, progress)
+        for kind, value in steps:
+            if kind == "comment":
+                generator.add_comment(value)
+                continue
+            progress(text="Preparing toolpath '{}'".format(value), percent=0)
+            toolpath = resolve_toolpath(ctx, value, progress)
             generator.add_moves(toolpath.path, toolpath.filters)
         generator.finish()
-        return ExportResult(filename="{}.ngc".format(export_name),
+        return ExportResult(filename="{}{}".format(export_name, extension),
                             content=stream.getvalue().encode("utf-8"),
                             media_type="text/plain")
     elif fmt.type == FormatType.MODEL:

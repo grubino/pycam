@@ -1,20 +1,23 @@
-import { useEffect, useMemo, useRef } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import type { ComponentRef, RefObject } from "react"
-import { Canvas, useThree } from "@react-three/fiber"
+import { Canvas, useFrame, useThree } from "@react-three/fiber"
 import { OrbitControls } from "@react-three/drei"
 import * as THREE from "three"
-import { Loader2, Maximize, X } from "lucide-react"
+import { Loader2, Maximize, Pause, Play, Square, X } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import type {
+  GCodeBackplot,
   GeometryPayload,
   Job,
   SimulationResult,
+  TimelineResult,
   ToolpathResult,
 } from "@/api/types"
-import { useCamStore } from "@/store/camStore"
+import { jobKindLabel, useCamStore } from "@/store/camStore"
+import { findSegmentAt, formatTimelineTime, positionAtTime } from "@/three/timelinePlayback"
 import { buildToolpathSegments } from "@/three/toolpathSegments"
 
 interface SceneBounds {
@@ -23,6 +26,14 @@ interface SceneBounds {
 }
 
 const DEFAULT_BOUNDS: SceneBounds = { min: [-15, -15, 0], max: [15, 15, 10] }
+
+const PLAYBACK_SPEEDS = [0.5, 1, 2, 4, 8]
+
+interface PlaybackClock {
+  time: number
+  playing: boolean
+  speed: number
+}
 
 type OrbitControlsRef = ComponentRef<typeof OrbitControls>
 
@@ -119,8 +130,8 @@ function ModelMesh({ geometry }: { geometry: GeometryPayload }) {
   )
 }
 
-function ToolpathLayer({ result }: { result: ToolpathResult }) {
-  const segments = useMemo(() => buildToolpathSegments(result.moves), [result])
+function ToolpathLayer({ moves }: { moves: ToolpathResult["moves"] }) {
+  const segments = useMemo(() => buildToolpathSegments(moves), [moves])
   const cutGeometry = useMemo(() => {
     if (segments.cutPositions.length === 0) return null
     const geometry = new THREE.BufferGeometry()
@@ -271,6 +282,170 @@ function SimulationHud({ name, result }: { name: string; result: SimulationResul
   )
 }
 
+function CutterMarker({
+  timeline,
+  clockRef,
+}: {
+  timeline: TimelineResult
+  clockRef: RefObject<PlaybackClock>
+}) {
+  const groupRef = useRef<THREE.Group>(null)
+  const defaultTool = timeline.tool
+  const [activeToolId, setActiveToolId] = useState<number | null>(
+    defaultTool?.tool_id ?? null,
+  )
+  const activeToolIdRef = useRef<number | null>(activeToolId)
+  useFrame(() => {
+    const group = groupRef.current
+    if (!group) return
+    const time = clockRef.current?.time ?? 0
+    const position = positionAtTime(timeline, time)
+    group.position.set(position[0], position[1], position[2])
+    const segment = findSegmentAt(timeline, time)
+    const segmentToolId = segment?.tool_id ?? defaultTool?.tool_id ?? null
+    if (segmentToolId !== activeToolIdRef.current) {
+      activeToolIdRef.current = segmentToolId
+      setActiveToolId(segmentToolId)
+    }
+  })
+  const tool =
+    (activeToolId !== null ? timeline.tools?.[String(activeToolId)] : undefined) ??
+    defaultTool
+  if (!tool) {
+    return (
+      <group ref={groupRef}>
+        <mesh>
+          <sphereGeometry args={[0.8, 16, 12]} />
+          <meshStandardMaterial color="#fbbf24" emissive="#b45309" emissiveIntensity={0.4} />
+        </mesh>
+      </group>
+    )
+  }
+  const radius = Math.max(tool.radius, 0.05)
+  const height = Math.max(tool.height, radius * 1.5)
+  if (tool.shape === "ball_nose") {
+    return (
+      <group ref={groupRef}>
+        <mesh position={[0, 0, radius]}>
+          <sphereGeometry args={[radius, 24, 16]} />
+          <meshStandardMaterial
+            color="#f59e0b"
+            emissive="#b45309"
+            emissiveIntensity={0.35}
+            transparent
+            opacity={0.9}
+          />
+        </mesh>
+        <mesh position={[0, 0, radius * 2 + height / 2]}>
+          <cylinderGeometry args={[radius * 0.55, radius * 0.55, height, 20]} />
+          <meshStandardMaterial color="#94a3b8" metalness={0.6} roughness={0.35} />
+        </mesh>
+      </group>
+    )
+  }
+  if (tool.shape === "torus" && tool.toroid_radius) {
+    const corner = Math.min(tool.toroid_radius, radius)
+    return (
+      <group ref={groupRef}>
+        <mesh position={[0, 0, corner]}>
+          <torusGeometry args={[Math.max(radius - corner, 0.001), corner, 12, 28]} />
+          <meshStandardMaterial
+            color="#f59e0b"
+            emissive="#b45309"
+            emissiveIntensity={0.35}
+            transparent
+            opacity={0.9}
+          />
+        </mesh>
+        <mesh position={[0, 0, corner + height / 2]}>
+          <cylinderGeometry args={[radius, radius, height, 24]} />
+          <meshStandardMaterial color="#94a3b8" metalness={0.6} roughness={0.35} />
+        </mesh>
+      </group>
+    )
+  }
+  return (
+    <group ref={groupRef}>
+      <mesh position={[0, 0, height / 2]}>
+        <cylinderGeometry args={[radius, radius, height, 24]} />
+        <meshStandardMaterial
+          color="#f59e0b"
+          emissive="#b45309"
+          emissiveIntensity={0.35}
+          transparent
+          opacity={0.9}
+        />
+      </mesh>
+    </group>
+  )
+}
+
+function PlaybackBar({
+  timeline,
+  playing,
+  speed,
+  displayTime,
+  onTogglePlay,
+  onSeek,
+  onSpeedChange,
+}: {
+  timeline: TimelineResult
+  playing: boolean
+  speed: number
+  displayTime: number
+  onTogglePlay: () => void
+  onSeek: (value: number) => void
+  onSpeedChange: (value: number) => void
+}) {
+  const total = Math.max(timeline.total_seconds, 0.01)
+  return (
+    <div className="pointer-events-auto flex items-center gap-2 rounded-lg border bg-background/85 px-3 py-2 text-xs shadow-lg backdrop-blur">
+      <Button
+        variant="outline"
+        size="icon-sm"
+        onClick={onTogglePlay}
+        title={playing ? "Pause" : "Play"}
+        aria-label={playing ? "Pause" : "Play"}
+      >
+        {playing ? <Pause /> : <Play />}
+      </Button>
+      <span className="w-[96px] whitespace-nowrap tabular-nums" aria-label="Playback time">
+        {formatTimelineTime(displayTime)} / {formatTimelineTime(timeline.total_seconds)}
+      </span>
+      <input
+        type="range"
+        min={0}
+        max={total}
+        step={0.01}
+        value={Math.min(displayTime, total)}
+        onChange={(event) => onSeek(Number(event.target.value))}
+        aria-label="Timeline position"
+        className="h-1.5 w-44 cursor-pointer accent-foreground"
+      />
+      <select
+        value={speed}
+        onChange={(event) => onSpeedChange(Number(event.target.value))}
+        aria-label="Playback speed"
+        title="Playback speed"
+        className="h-7 rounded-md border bg-background px-1.5 text-xs"
+      >
+        {PLAYBACK_SPEEDS.map((option) => (
+          <option key={option} value={option}>
+            {option}×
+          </option>
+        ))}
+      </select>
+      <span
+        className="max-w-[130px] truncate text-muted-foreground"
+        aria-label="Timeline machine"
+        title={`Machine: ${timeline.machine ?? "default"}`}
+      >
+        {timeline.machine ?? "default"}
+      </span>
+    </div>
+  )
+}
+
 function CameraRig({
   bounds,
   fitKey,
@@ -320,13 +495,19 @@ function CameraRig({
 function SceneContent({
   geometryEntries,
   result,
+  backplot,
   simulation,
+  timeline,
+  playbackRef,
   bounds,
   fitKey,
 }: {
   geometryEntries: [string, GeometryPayload][]
   result: ToolpathResult | null
+  backplot: GCodeBackplot | null
   simulation: SimulationResult | null
+  timeline: TimelineResult | null
+  playbackRef: RefObject<PlaybackClock>
   bounds: SceneBounds | null
   fitKey: number
 }) {
@@ -381,7 +562,9 @@ function SceneContent({
           <ModelMesh key={name} geometry={geometry} />
         ))
       )}
-      {result ? <ToolpathLayer result={result} /> : null}
+      {result ? <ToolpathLayer moves={result.moves} /> : null}
+      {backplot ? <ToolpathLayer moves={backplot.moves} /> : null}
+      {timeline ? <CutterMarker timeline={timeline} clockRef={playbackRef} /> : null}
     </>
   )
 }
@@ -428,12 +611,79 @@ function ToolpathHud({ name, result }: { name: string; result: ToolpathResult })
   )
 }
 
-function JobProgressCard({ job }: { job: Job }) {
+function BackplotHud({ backplot }: { backplot: GCodeBackplot }) {
+  const hide = useCamStore((state) => state.clearVisibleBackplot)
+  const summary = backplot.summary
+  const warnings = summary.warnings
   return (
-    <div className="pointer-events-none absolute bottom-8 left-1/2 w-80 -translate-x-1/2 rounded-lg border bg-background/90 p-3 text-xs shadow-lg backdrop-blur">
+    <div className="pointer-events-auto w-72 rounded-lg border bg-background/85 p-3 text-xs shadow-lg backdrop-blur">
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <span className="truncate font-medium">G-code: {backplot.filename}</span>
+          <span className="text-muted-foreground">
+            {summary.line_count} lines · {summary.move_count} moves ({summary.rapid_moves}{" "}
+            rapid, {summary.cut_moves} cut
+            {summary.arc_count > 0 ? `, ${summary.arc_count} arcs` : ""})
+          </span>
+          <span className="text-muted-foreground">
+            {formatDuration(backplot.stats.duration_minutes)} ·{" "}
+            {backplot.stats.distance.toFixed(1)} mm
+            {summary.tool_count > 0 ? ` · tools T${summary.tools.join(", T")}` : ""}
+          </span>
+          {summary.source_units !== "mm" ? (
+            <span className="text-muted-foreground">
+              source units: {summary.source_units} (normalized to mm)
+            </span>
+          ) : null}
+          {warnings.length > 0 ? (
+            <span className="text-amber-500" title={warnings.join("\n")}>
+              {warnings.length} import warning{warnings.length === 1 ? "" : "s"}:{" "}
+              {warnings[0]}
+            </span>
+          ) : null}
+        </div>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          onClick={hide}
+          title="Hide backplot"
+          aria-label="Hide backplot"
+        >
+          <X />
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+function JobProgressCard({ job }: { job: Job }) {
+  const cancelActiveJob = useCamStore((state) => state.cancelActiveJob)
+  const cancellingJob = useCamStore((state) => state.cancellingJob)
+  const canCancel = job.status === "queued" || job.status === "running"
+  return (
+    <div className="pointer-events-auto absolute bottom-8 left-1/2 w-80 -translate-x-1/2 rounded-lg border bg-background/90 p-3 text-xs shadow-lg backdrop-blur">
       <div className="flex items-center justify-between gap-2">
-        <span className="font-medium capitalize">{job.kind.replace("_", " ")}</span>
-        <span className="text-muted-foreground">{job.status}</span>
+        <span className="font-medium">{jobKindLabel(job.kind)}</span>
+        <div className="flex items-center gap-2">
+          <span className="text-muted-foreground">{job.status}</span>
+          {canCancel ? (
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => void cancelActiveJob()}
+              disabled={cancellingJob}
+              title="Cancel running job"
+              aria-label="Cancel job"
+            >
+              {cancellingJob ? (
+                <Loader2 className="size-3 animate-spin" />
+              ) : (
+                <Square className="size-3" />
+              )}
+              {cancellingJob ? "Cancelling..." : "Cancel"}
+            </Button>
+          ) : null}
+        </div>
       </div>
       <p className="mt-1 truncate text-muted-foreground">{job.message ?? "Working..."}</p>
       <Progress value={job.progress ?? 0} className="mt-2 w-full" />
@@ -449,12 +699,37 @@ export function Viewport() {
   const requestFit = useCamStore((state) => state.requestFit)
   const activeJob = useCamStore((state) => state.activeJob)
   const geometryLoading = useCamStore((state) => state.geometryLoading)
+  const uploadingModel = useCamStore((state) => state.uploadingModel)
   const simulations = useCamStore((state) => state.simulations)
   const visibleSimulation = useCamStore((state) => state.visibleSimulation)
   const simulating = useCamStore((state) => state.simulating)
+  const timelines = useCamStore((state) => state.timelines)
+  const timelineMachines = useCamStore((state) => state.timelineMachines)
+  const timelineLoadingKey = useCamStore((state) => state.timelineLoadingKey)
+  const timelineErrorKey = useCamStore((state) => state.timelineErrorKey)
+  const loadTimeline = useCamStore((state) => state.loadTimeline)
+  const dirty = useCamStore((state) => state.dirty)
+  const backplots = useCamStore((state) => state.backplots)
+  const visibleBackplot = useCamStore((state) => state.visibleBackplot)
+  const backplotLoading = useCamStore((state) => state.backplotLoading)
+  const uploadingGcode = useCamStore((state) => state.uploadingGcode)
 
   const result = visibleToolpath ? toolpathResults[visibleToolpath] : undefined
   const simulation = visibleSimulation ? simulations[visibleSimulation] : undefined
+  const backplot = visibleBackplot ? backplots[visibleBackplot] : undefined
+  const selectedTimelineMachine = visibleToolpath
+    ? (timelineMachines[visibleToolpath] ?? null)
+    : null
+  const expectedTimelineKey = visibleToolpath
+    ? `${visibleToolpath}::${selectedTimelineMachine ?? ""}`
+    : null
+  const cachedTimeline = expectedTimelineKey ? timelines[expectedTimelineKey] : undefined
+  const timeline =
+    cachedTimeline && visibleToolpath && cachedTimeline.toolpath === visibleToolpath
+      ? cachedTimeline
+      : undefined
+  const activeTimeline = backplot?.timeline ?? timeline
+  const timelineLoading = timelineLoadingKey !== null
   const geometryEntries = useMemo(
     () => Object.entries(geometries) as [string, GeometryPayload][],
     [geometries],
@@ -471,10 +746,113 @@ export function Viewport() {
     if (result) {
       combined = includeBounds(combined, result.stats.bounds)
     }
+    if (backplot) {
+      combined = includeBounds(combined, backplot.stats.bounds)
+    }
     return combined
-  }, [geometryEntries, result, simulation])
+  }, [geometryEntries, result, simulation, backplot])
 
-  const isEmpty = geometryEntries.length === 0 && !result && !simulation
+  const isEmpty = geometryEntries.length === 0 && !result && !simulation && !backplot
+
+  useEffect(() => {
+    if (!visibleToolpath || !result) return
+    if (timeline) return
+    if (dirty || timelineLoading) return
+    if (expectedTimelineKey && timelineErrorKey === expectedTimelineKey) return
+    void loadTimeline(visibleToolpath)
+  }, [
+    visibleToolpath,
+    result,
+    timeline,
+    dirty,
+    timelineLoading,
+    expectedTimelineKey,
+    timelineErrorKey,
+    loadTimeline,
+  ])
+
+  const playbackRef = useRef<PlaybackClock>({ time: 0, playing: false, speed: 1 })
+  const [playback, setPlayback] = useState<{
+    key: string
+    playing: boolean
+    time: number
+  }>({ key: "", playing: false, time: 0 })
+  const [speed, setSpeed] = useState(1)
+  const timelineIdentity = activeTimeline
+    ? `${visibleBackplot ? `backplot:${visibleBackplot}` : "toolpath"}|${activeTimeline.toolpath}|${activeTimeline.machine ?? ""}`
+    : ""
+  const isCurrentTimeline = playback.key === timelineIdentity
+  const playing = isCurrentTimeline && playback.playing
+  const displayTime = isCurrentTimeline ? playback.time : 0
+
+  useEffect(() => {
+    playbackRef.current.time = 0
+    playbackRef.current.playing = false
+  }, [timelineIdentity])
+
+  useEffect(() => {
+    playbackRef.current.speed = speed
+  }, [speed])
+
+  useEffect(() => {
+    if (!playing || !activeTimeline) return
+    const clock = playbackRef.current
+    let frame = 0
+    let last = performance.now()
+    let lastDisplay = last
+    const tick = (now: number) => {
+      const delta = Math.min(0.1, (now - last) / 1000)
+      last = now
+      clock.time = Math.min(
+        activeTimeline.total_seconds,
+        clock.time + delta * Math.max(clock.speed, 0.01),
+      )
+      if (now - lastDisplay > 80) {
+        lastDisplay = now
+        setPlayback((previous) =>
+          previous.key === timelineIdentity ? { ...previous, time: clock.time } : previous,
+        )
+      }
+      if (clock.time >= activeTimeline.total_seconds) {
+        clock.playing = false
+        setPlayback((previous) =>
+          previous.key === timelineIdentity
+            ? { ...previous, playing: false, time: clock.time }
+            : previous,
+        )
+        return
+      }
+      frame = requestAnimationFrame(tick)
+    }
+    clock.playing = true
+    frame = requestAnimationFrame(tick)
+    return () => {
+      cancelAnimationFrame(frame)
+      clock.playing = false
+    }
+  }, [playing, activeTimeline, timelineIdentity])
+
+  const togglePlay = () => {
+    if (!activeTimeline) return
+    if (playing) {
+      const time = playbackRef.current.time
+      playbackRef.current.playing = false
+      setPlayback({ key: timelineIdentity, playing: false, time })
+      return
+    }
+    if (playbackRef.current.time >= activeTimeline.total_seconds) {
+      playbackRef.current.time = 0
+    }
+    playbackRef.current.playing = true
+    setPlayback({ key: timelineIdentity, playing: true, time: playbackRef.current.time })
+  }
+
+  const seekTimeline = (value: number) => {
+    if (!activeTimeline) return
+    const clamped = Math.min(Math.max(value, 0), activeTimeline.total_seconds)
+    playbackRef.current.time = clamped
+    setPlayback({ key: timelineIdentity, playing, time: clamped })
+  }
 
   return (
     <div className="relative min-h-0 min-w-0 flex-1">
@@ -496,7 +874,10 @@ export function Viewport() {
         <SceneContent
           geometryEntries={geometryEntries}
           result={result ?? null}
+          backplot={backplot ?? null}
           simulation={simulation ?? null}
+          timeline={activeTimeline ?? null}
+          playbackRef={playbackRef}
           bounds={bounds}
           fitKey={fitRequest}
         />
@@ -504,6 +885,7 @@ export function Viewport() {
 
       <div className="pointer-events-none absolute top-3 left-3 flex flex-col items-start gap-2">
         {visibleToolpath && result ? <ToolpathHud name={visibleToolpath} result={result} /> : null}
+        {visibleBackplot && backplot ? <BackplotHud backplot={backplot} /> : null}
         {visibleSimulation && simulation ? (
           <SimulationHud name={visibleSimulation} result={simulation} />
         ) : null}
@@ -513,15 +895,45 @@ export function Viewport() {
             Simulating...
           </Badge>
         ) : null}
-        {geometryLoading ? <Badge variant="secondary">Loading geometry...</Badge> : null}
+        {timelineLoading ? (
+          <Badge variant="secondary">
+            <Loader2 className="size-3 animate-spin" />
+            Timeline...
+          </Badge>
+        ) : null}
+        {backplotLoading ? (
+          <Badge variant="secondary">
+            <Loader2 className="size-3 animate-spin" />
+            Loading backplot...
+          </Badge>
+        ) : null}
+        {uploadingModel ? (
+          <Badge variant="secondary">
+            <Loader2 className="size-3 animate-spin" />
+            <span className="max-w-56 truncate">Uploading {uploadingModel}...</span>
+          </Badge>
+        ) : null}
+        {uploadingGcode ? (
+          <Badge variant="secondary">
+            <Loader2 className="size-3 animate-spin" />
+            <span className="max-w-56 truncate">Uploading {uploadingGcode}...</span>
+          </Badge>
+        ) : null}
+        {geometryLoading ? (
+          <Badge variant="secondary">
+            <Loader2 className="size-3 animate-spin" />
+            Loading geometry...
+          </Badge>
+        ) : null}
         {isEmpty && !geometryLoading ? (
           <div className="rounded-lg border bg-background/80 px-3 py-2 text-xs text-muted-foreground shadow-lg backdrop-blur">
-            Import a model (STL, DXF or SVG) from the Models section to get started.
+            Import a model (STL, DXF or SVG) from Models or G-code from the G-code section to
+            get started.
           </div>
         ) : null}
       </div>
 
-      <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2">
+      <div className="pointer-events-none absolute bottom-3 left-3 right-3 flex flex-wrap items-center gap-2">
         <Button
           variant="outline"
           size="sm"
@@ -532,9 +944,22 @@ export function Viewport() {
           <Maximize data-icon="inline-start" />
           Fit view
         </Button>
+        {activeTimeline ? (
+          <PlaybackBar
+            timeline={activeTimeline}
+            playing={playing}
+            speed={speed}
+            displayTime={displayTime}
+            onTogglePlay={togglePlay}
+            onSeek={seekTimeline}
+            onSpeedChange={setSpeed}
+          />
+        ) : null}
       </div>
 
-      {activeJob ? <JobProgressCard job={activeJob} /> : null}
+      {activeJob && (activeJob.status === "queued" || activeJob.status === "running") ? (
+        <JobProgressCard job={activeJob} />
+      ) : null}
     </div>
   )
 }

@@ -1,3 +1,4 @@
+import { useEffect } from "react"
 import { Eye, Loader2, Play } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
@@ -27,11 +28,20 @@ export function ToolpathEditor({ name }: { name: string }) {
   const resultSummary = useCamStore((state) =>
     state.toolpathList.find((entry) => entry.name === name),
   )
+  const simulation = useCamStore((state) => state.simulations[name])
   const visibleToolpath = useCamStore((state) => state.visibleToolpath)
   const jobBusy = useCamStore((state) => state.jobBusy)
   const generateToolpath = useCamStore((state) => state.generateToolpath)
   const loadToolpathResult = useCamStore((state) => state.loadToolpathResult)
+  const loadStoredSimulation = useCamStore((state) => state.loadStoredSimulation)
   const updateItem = useCamStore((state) => state.updateItem)
+
+  useEffect(() => {
+    if (resultSummary && !simulation) {
+      void loadStoredSimulation(name)
+    }
+  }, [name, resultSummary, simulation, loadStoredSimulation])
+
   if (!toolpath) return null
 
   const patch = (partial: Partial<ToolpathDef>) => {

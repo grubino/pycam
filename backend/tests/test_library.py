@@ -99,6 +99,12 @@ def test_phase3_domain_validation():
     with pytest.raises(ValidationError):
         MachineDef(max_feed=0)
     with pytest.raises(ValidationError):
+        MachineDef(rapid_feed=0)
+    with pytest.raises(ValidationError):
+        MachineDef(acceleration=-10)
+    with pytest.raises(ValidationError):
+        MachineDef(tool_change_time=-1)
+    with pytest.raises(ValidationError):
         MaterialDef(cutting_speed=0)
     with pytest.raises(ValidationError):
         MaterialDef(chipload_factor=-0.1)

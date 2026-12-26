@@ -10,6 +10,7 @@ import { MachineEditor } from "@/features/inspector/MachineEditor"
 import { MaterialEditor } from "@/features/inspector/MaterialEditor"
 import { ModelEditor } from "@/features/inspector/ModelEditor"
 import { ProcessEditor } from "@/features/inspector/ProcessEditor"
+import { ProgramEditor } from "@/features/inspector/ProgramEditor"
 import { StockEditor } from "@/features/inspector/StockEditor"
 import { TaskEditor } from "@/features/inspector/TaskEditor"
 import { ToolEditor } from "@/features/inspector/ToolEditor"
@@ -26,6 +27,7 @@ const COLLECTION_TITLES: Record<CollectionKey, string> = {
   stock: "Stock",
   tasks: "Task",
   toolpaths: "Toolpath",
+  programs: "Program",
   export_settings: "Export settings",
   exports: "Export",
 }
@@ -50,6 +52,8 @@ function EditorFor({ collection, name }: { collection: CollectionKey; name: stri
       return <TaskEditor name={name} />
     case "toolpaths":
       return <ToolpathEditor name={name} />
+    case "programs":
+      return <ProgramEditor name={name} />
     case "export_settings":
       return <ExportSettingsEditor name={name} />
     case "exports":

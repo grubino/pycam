@@ -12,12 +12,16 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 from cam.domain import ToolShape
 from cam.errors import InvalidDataError
+from cam.heightmap import simulate_segments
 from cam.engine.toolpath import (MOVE_ARC, MOVE_SAFETY, MOVE_STRAIGHT,
                                  MOVE_STRAIGHT_RAPID)
 from cam.executor import (ProgressReporter, resolve_model, resolve_stock_box,
                           resolve_toolpath_source)
+from cam.machines import check_machine_envelope
 
 MAX_CELLS_PER_AXIS = 180
 MIN_CELLS_PER_AXIS = 16
@@ -68,12 +72,12 @@ def _tool_profile(tool):
     """
     radius = float(tool.radius)
     if tool.shape == ToolShape.FLAT_BOTTOM:
-        return radius, (lambda distance: 0.0), True
+        return radius, 0.0, True
     if tool.shape == ToolShape.BALL_NOSE:
         radius_squared = radius * radius
 
         def ball_profile(distance):
-            return radius - math.sqrt(max(0.0, radius_squared - distance * distance))
+            return radius - np.sqrt(np.maximum(0.0, radius_squared - distance * distance))
 
         return radius, ball_profile, False
     if tool.shape == ToolShape.TORUS:
@@ -85,10 +89,8 @@ def _tool_profile(tool):
         corner_squared = corner * corner
 
         def torus_profile(distance):
-            if distance <= flat_radius:
-                return 0.0
-            offset = distance - flat_radius
-            return corner - math.sqrt(max(0.0, corner_squared - offset * offset))
+            offset = np.maximum(distance - flat_radius, 0.0)
+            return corner - np.sqrt(np.maximum(0.0, corner_squared - offset * offset))
 
         return radius, torus_profile, False
     raise InvalidDataError("Unknown tool shape: {}".format(tool.shape))
@@ -119,93 +121,9 @@ def _choose_grid(lower, upper, radius, path_length, resolution):
 
 def _simulate_segments(segments, lower, upper, nx, ny, cell_x, cell_y, radius,
                        profile, is_flat):
-    """Sweep the cutter along all cutting segments, lowering the heightmap."""
-    lower_x = float(lower[0])
-    lower_y = float(lower[1])
-    top_z = float(upper[2])
-    floor_z = float(lower[2])
-    heights = [top_z] * (nx * ny)
-    xs = [lower_x + (index + 0.5) * cell_x for index in range(nx)]
-    ys = [lower_y + (index + 0.5) * cell_y for index in range(ny)]
-    radius_squared = radius * radius
-    samples = 0
-
-    def stamp(tx, ty, tz):
-        nonlocal samples
-        samples += 1
-        if is_flat:
-            cut_z = tz if tz > floor_z else floor_z
-            j_start = int(math.ceil((ty - radius - lower_y) / cell_y - 0.5))
-            j_end = int(math.floor((ty + radius - lower_y) / cell_y - 0.5))
-            if j_start < 0:
-                j_start = 0
-            if j_end >= ny:
-                j_end = ny - 1
-            for j in range(j_start, j_end + 1):
-                dy = ys[j] - ty
-                dy_squared = dy * dy
-                if dy_squared > radius_squared:
-                    continue
-                half_width = math.sqrt(radius_squared - dy_squared)
-                i_start = int(math.ceil((tx - half_width - lower_x) / cell_x - 0.5))
-                i_end = int(math.floor((tx + half_width - lower_x) / cell_x - 0.5))
-                if i_start < 0:
-                    i_start = 0
-                if i_end >= nx:
-                    i_end = nx - 1
-                if i_end < i_start:
-                    continue
-                base = j * nx
-                row = heights[base + i_start: base + i_end + 1]
-                heights[base + i_start: base + i_end + 1] = [
-                    cut_z if value > cut_z else value for value in row]
-            return
-        j_start = int(math.floor((ty - radius - lower_y) / cell_y - 0.5))
-        j_end = int(math.ceil((ty + radius - lower_y) / cell_y - 0.5))
-        if j_start < 0:
-            j_start = 0
-        if j_end >= ny:
-            j_end = ny - 1
-        i_start = int(math.floor((tx - radius - lower_x) / cell_x - 0.5))
-        i_end = int(math.ceil((tx + radius - lower_x) / cell_x - 0.5))
-        if i_start < 0:
-            i_start = 0
-        if i_end >= nx:
-            i_end = nx - 1
-        for j in range(j_start, j_end + 1):
-            dy = ys[j] - ty
-            dy_squared = dy * dy
-            if dy_squared > radius_squared:
-                continue
-            base = j * nx
-            for i in range(i_start, i_end + 1):
-                dx = xs[i] - tx
-                distance_squared = dx * dx + dy_squared
-                if distance_squared > radius_squared:
-                    continue
-                value = tz + profile(math.sqrt(distance_squared))
-                if value < floor_z:
-                    value = floor_z
-                index = base + i
-                if value < heights[index]:
-                    heights[index] = value
-
-    step = min(cell_x, cell_y)
-    for start, end in segments:
-        dx = end[0] - start[0]
-        dy = end[1] - start[1]
-        dz = end[2] - start[2]
-        length = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if length <= 1e-12:
-            stamp(start[0], start[1], start[2])
-            continue
-        count = int(math.ceil(length / step))
-        if count < 1:
-            count = 1
-        for index in range(count + 1):
-            t = index / count
-            stamp(start[0] + dx * t, start[1] + dy * t, start[2] + dz * t)
-    return heights, samples, top_z, floor_z
+    """Sweep the cutter along cutting segments, lowering the heightmap."""
+    return simulate_segments(segments, lower, upper, nx, ny, cell_x, cell_y,
+                             radius, profile, is_flat)
 
 
 def _height_extremes(heights, nx, ny, lower, cell_x, cell_y, x, y):
@@ -236,14 +154,68 @@ def _height_extremes(heights, nx, ny, lower, cell_x, cell_y, x, y):
     return minimum, maximum
 
 
+def _model_sample_points(model):
+    """Return cached ``(x, y, target_z)`` sample arrays for upward triangles."""
+    cached = getattr(model, "_simulation_sample_points", None)
+    if cached is not None:
+        return cached
+    triangles = model.triangles()
+    empty = np.empty(0, dtype=np.float64)
+    if len(triangles) == 0:
+        result = (empty, empty, empty)
+    else:
+        p1 = np.asarray([triangle.p1 for triangle in triangles], dtype=np.float64)
+        p2 = np.asarray([triangle.p2 for triangle in triangles], dtype=np.float64)
+        p3 = np.asarray([triangle.p3 for triangle in triangles], dtype=np.float64)
+        normal_z = np.empty(len(triangles), dtype=np.float64)
+        for index, triangle in enumerate(triangles):
+            normal = getattr(triangle, "normal", None)
+            if normal is not None:
+                normal_z[index] = normal[2]
+            else:
+                # engine triangles store vertices in clockwise order (legacy)
+                q1, q2, q3 = triangle.p1, triangle.p2, triangle.p3
+                normal_z[index] = -((q2[0] - q1[0]) * (q3[1] - q1[1])
+                                    - (q2[1] - q1[1]) * (q3[0] - q1[0]))
+        upward = normal_z > 1e-9
+        if not upward.any():
+            result = (empty, empty, empty)
+        else:
+            p1 = p1[upward]
+            p2 = p2[upward]
+            p3 = p3[upward]
+            weights = np.asarray(TRIANGLE_SAMPLES, dtype=np.float64)
+            weight_a = weights[:, 0][None, :]
+            weight_b = weights[:, 1][None, :]
+            weight_c = 1.0 - weight_a - weight_b
+            sample_x = (p1[:, 0][:, None] * weight_a
+                        + p2[:, 0][:, None] * weight_b
+                        + p3[:, 0][:, None] * weight_c).ravel()
+            sample_y = (p1[:, 1][:, None] * weight_a
+                        + p2[:, 1][:, None] * weight_b
+                        + p3[:, 1][:, None] * weight_c).ravel()
+            target_z = (p1[:, 2][:, None] * weight_a
+                        + p2[:, 2][:, None] * weight_b
+                        + p3[:, 2][:, None] * weight_c).ravel()
+            result = (sample_x, sample_y, target_z)
+    try:
+        model._simulation_sample_points = result
+    except (AttributeError, TypeError):
+        pass
+    return result
+
+
 def _verify_models(ctx, model_names, heights, nx, ny, lower, cell_x, cell_y,
                    tolerance, progress):
     """Compare the simulated surface against upward-facing design model samples.
 
     Only upward-facing triangles are sampled because a heightmap describes the
     visible-from-above surface (vertical walls and overhangs cannot be
-    represented in it).
+    represented in it).  Triangle samples are evaluated with NumPy in bulk.
     """
+    heights = np.asarray(heights, dtype=np.float64)
+    if heights.ndim == 1:
+        heights = heights.reshape((ny, nx))
     verified_models = []
     skipped_models = []
     sample_count = 0
@@ -258,39 +230,46 @@ def _verify_models(ctx, model_names, heights, nx, ny, lower, cell_x, cell_y,
             skipped_models.append(name)
             continue
         verified_models.append(name)
-        for triangle in model.triangles():
-            p1, p2, p3 = triangle.p1, triangle.p2, triangle.p3
-            normal = getattr(triangle, "normal", None)
-            if normal is not None:
-                normal_z = normal[2]
-            else:
-                # engine triangles store vertices in clockwise order (legacy)
-                normal_z = -((p2[0] - p1[0]) * (p3[1] - p1[1])
-                             - (p2[1] - p1[1]) * (p3[0] - p1[0]))
-            if normal_z <= 1e-9:
-                continue
-            for weight_a, weight_b in TRIANGLE_SAMPLES:
-                weight_c = 1.0 - weight_a - weight_b
-                x = weight_a * p1[0] + weight_b * p2[0] + weight_c * p3[0]
-                y = weight_a * p1[1] + weight_b * p2[1] + weight_c * p3[1]
-                target_z = weight_a * p1[2] + weight_b * p2[2] + weight_c * p3[2]
-                extremes = _height_extremes(
-                    heights, nx, ny, lower, cell_x, cell_y, x, y)
-                if extremes is None:
-                    outside_samples += 1
-                    continue
-                minimum_surface, maximum_surface = extremes
-                sample_count += 1
-                gouge = target_z - maximum_surface
-                leftover = minimum_surface - target_z
-                if gouge > max_gouge:
-                    max_gouge = gouge
-                if leftover > max_leftover:
-                    max_leftover = leftover
-                if gouge > tolerance:
-                    gouge_samples += 1
-                if leftover > tolerance:
-                    leftover_samples += 1
+        sample_x, sample_y, target_z = _model_sample_points(model)
+        if sample_x.size == 0:
+            continue
+        center_i = np.rint((sample_x - lower[0]) / cell_x - 0.5).astype(np.int64)
+        center_j = np.rint((sample_y - lower[1]) / cell_y - 0.5).astype(np.int64)
+        valid = ((center_i >= -1) & (center_i <= nx)
+                 & (center_j >= -1) & (center_j <= ny))
+        outside_samples += int(np.count_nonzero(~valid))
+        if not valid.any():
+            continue
+        ci = center_i[valid]
+        cj = center_j[valid]
+        target = target_z[valid]
+        sample_count += int(ci.size)
+        pad_min = np.full((ny + 4, nx + 4), np.inf, dtype=np.float64)
+        pad_max = np.full((ny + 4, nx + 4), -np.inf, dtype=np.float64)
+        pad_min[2:ny + 2, 2:nx + 2] = heights
+        pad_max[2:ny + 2, 2:nx + 2] = heights
+        rows = cj + 2
+        cols = ci + 2
+        minimum_surface = np.full(ci.shape, np.inf, dtype=np.float64)
+        maximum_surface = np.full(ci.shape, -np.inf, dtype=np.float64)
+        for delta_i in (-1, 0, 1):
+            for delta_j in (-1, 0, 1):
+                np.minimum(minimum_surface,
+                           pad_min[rows + delta_j, cols + delta_i],
+                           out=minimum_surface)
+                np.maximum(maximum_surface,
+                           pad_max[rows + delta_j, cols + delta_i],
+                           out=maximum_surface)
+        gouge = target - maximum_surface
+        leftover = minimum_surface - target
+        gouge_max = float(gouge.max())
+        if gouge_max > max_gouge:
+            max_gouge = gouge_max
+        leftover_max = float(leftover.max())
+        if leftover_max > max_leftover:
+            max_leftover = leftover_max
+        gouge_samples += int(np.count_nonzero(gouge > tolerance))
+        leftover_samples += int(np.count_nonzero(leftover > tolerance))
     return {
         "tolerance": tolerance,
         "models": verified_models,
@@ -302,40 +281,6 @@ def _verify_models(ctx, model_names, heights, nx, ny, lower, cell_x, cell_y,
         "leftover_samples": leftover_samples,
         "max_leftover": round(max_leftover, 4),
         "passed": (gouge_samples == 0) and (leftover_samples == 0),
-    }
-
-
-def _check_machine(machine_name, machine, toolpath_payload):
-    """Check the toolpath bounds against the machine work envelope."""
-    origin_axes = machine.work_origin
-    origin = [
-        0.0 if value is None else float(value)
-        for value in (origin_axes.x, origin_axes.y, origin_axes.z)
-    ]
-    area = [float(machine.work_area.x), float(machine.work_area.y),
-            float(machine.work_area.z)]
-    envelope_upper = [origin[index] + area[index] for index in range(3)]
-    bounds = toolpath_payload.get("stats", {}).get("bounds", {})
-    low = list(bounds.get("min") or [None, None, None])
-    high = list(bounds.get("max") or [None, None, None])
-    violations = []
-    for index, axis in enumerate(("x", "y", "z")):
-        if low[index] is None or high[index] is None:
-            continue
-        low_value = float(low[index])
-        high_value = float(high[index])
-        if low_value < origin[index] - 1e-6:
-            violations.append({"axis": axis, "side": "min",
-                               "excess": round(origin[index] - low_value, 4)})
-        if high_value > envelope_upper[index] + 1e-6:
-            violations.append({"axis": axis, "side": "max",
-                               "excess": round(high_value - envelope_upper[index], 4)})
-    return {
-        "machine": machine_name,
-        "fits": not violations,
-        "work_origin": origin,
-        "work_area": area,
-        "violations": violations,
     }
 
 
@@ -388,13 +333,14 @@ def simulate_toolpath(ctx, toolpath_name, toolpath_payload, stock_name,
         ctx, model_names, heights, nx, ny, (lower[0], lower[1]), cell_x, cell_y,
         tolerance, progress)
     verification["machine"] = (
-        _check_machine(machine_name, machine, toolpath_payload)
+        check_machine_envelope(machine_name, machine, toolpath_payload)
         if machine is not None else None)
     cell_area = cell_x * cell_y
     stock_volume = (upper[0] - lower[0]) * (upper[1] - lower[1]) * (upper[2] - lower[2])
-    removed_volume = sum(top_z - value for value in heights) * cell_area
-    remaining_volume = sum(value - floor_z for value in heights) * cell_area
+    removed_volume = float(np.sum(top_z - heights) * cell_area)
+    remaining_volume = float(np.sum(heights - floor_z) * cell_area)
     removed_percent = 100.0 * removed_volume / stock_volume if stock_volume > 0 else 0.0
+    heights_flat = heights.ravel()
     progress(percent=100)
     return {
         "toolpath": toolpath_name,
@@ -412,7 +358,7 @@ def simulate_toolpath(ctx, toolpath_name, toolpath_payload, stock_name,
             "top_z": top_z,
             "floor_z": floor_z,
         },
-        "heights": [round(value, 4) for value in heights],
+        "heights": [round(float(value), 4) for value in heights_flat],
         "stats": {
             "cells": nx * ny,
             "cutting_moves": cutting_moves,
@@ -421,8 +367,8 @@ def simulate_toolpath(ctx, toolpath_name, toolpath_payload, stock_name,
             "removed_volume": round(removed_volume, 2),
             "remaining_volume": round(remaining_volume, 2),
             "removed_percent": round(removed_percent, 2),
-            "min_z": round(min(heights), 4),
-            "max_z": round(max(heights), 4),
+            "min_z": round(float(heights.min()), 4),
+            "max_z": round(float(heights.max()), 4),
         },
         "verification": verification,
     }

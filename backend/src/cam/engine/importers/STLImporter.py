@@ -36,23 +36,8 @@ log = cam.engine.log.get_logger()
 HEADER_SIZE = 80
 # The amount of bytes in the count field
 COUNT_SIZE = 4
-
-vertices = 0
-edges = 0
-kdtree = None
-last_unique_vertex = (None, None, None)
-
-
-def get_unique_vertex(x, y, z):
-    global vertices, last_unique_vertex
-    if kdtree:
-        p = kdtree.point(x, y, z)
-        if p == last_unique_vertex:
-            vertices += 1
-        return p
-    else:
-        vertices += 1
-        return (x, y, z)
+# Limit per-triangle warnings for dense meshes with many degenerate facets.
+MAX_INVALID_TRIANGLE_WARNINGS = 3
 
 
 def get_facet_count_if_binary_format(source):
@@ -88,12 +73,8 @@ def get_facet_count_if_binary_format(source):
 
 
 def import_model(filename, use_kdtree=True, callback=None, **kwargs):
-    global vertices, edges, kdtree
-    vertices = 0
-    edges = 0
-    kdtree = None
-
     normal_conflict_warning_seen = False
+    invalid_triangle_count = 0
 
     if hasattr(filename, "read"):
         # make sure that the input stream can seek and has ".len"
@@ -114,8 +95,14 @@ def import_model(filename, use_kdtree=True, callback=None, **kwargs):
     facet_count = get_facet_count_if_binary_format(f)
     is_binary = (facet_count is not None)
 
-    if use_kdtree:
-        kdtree = PointKdtree([], 3, 1, epsilon)
+    # Keep the kdtree local to this import: concurrent imports must not share it.
+    kdtree = PointKdtree([], 3, 1, epsilon) if use_kdtree else None
+
+    def get_unique_vertex(x, y, z):
+        if kdtree is not None:
+            return kdtree.point(x, y, z)
+        return (x, y, z)
+
     model = Model(use_kdtree)
 
     t = None
@@ -175,8 +162,10 @@ def import_model(filename, use_kdtree=True, callback=None, **kwargs):
                 # the three points are in a line - or two points are identical
                 # usually this is caused by points, that are too close together
                 # check the tolerance value in pycam/Geometry/PointKdtree.py
-                log.warn("Skipping invalid triangle: %s / %s / %s (maybe the resolution of the "
-                         "model is too high?)", p1, p2, p3)
+                invalid_triangle_count += 1
+                if invalid_triangle_count <= MAX_INVALID_TRIANGLE_WARNINGS:
+                    log.warn("Skipping invalid triangle: %s / %s / %s (maybe the resolution "
+                             "of the model is too high?)", p1, p2, p3)
                 continue
             if n:
                 t.normal = n
@@ -272,8 +261,10 @@ def import_model(filename, use_kdtree=True, callback=None, **kwargs):
                     # identical. Usually this is caused by points, that are too
                     # close together. Check the tolerance value in
                     # pycam/Geometry/PointKdtree.py.
-                    log.warn("Skipping invalid triangle: %s / %s / %s (maybe the resolution of "
-                             "the model is too high?)", p1, p2, p3)
+                    invalid_triangle_count += 1
+                    if invalid_triangle_count <= MAX_INVALID_TRIANGLE_WARNINGS:
+                        log.warn("Skipping invalid triangle: %s / %s / %s (maybe the resolution "
+                                 "of the model is too high?)", p1, p2, p3)
                     n, p1, p2, p3 = (None, None, None, None)
                     continue
                 n, p1, p2, p3 = (None, None, None, None)
@@ -284,10 +275,11 @@ def import_model(filename, use_kdtree=True, callback=None, **kwargs):
                 continue
 
     # TODO display unique vertices and edges count - currently not counted
+    if invalid_triangle_count > MAX_INVALID_TRIANGLE_WARNINGS:
+        log.warn("Skipped %d invalid (degenerate) triangles in '%s' - the mesh may contain "
+                 "coincident vertices or sliver facets. This is usually harmless.",
+                 invalid_triangle_count, filename)
     log.info("Imported STL model: %d triangles", len(model.triangles()))
-    vertices = 0
-    edges = 0
-    kdtree = None
 
     if not model:
         # no valid items added to the model

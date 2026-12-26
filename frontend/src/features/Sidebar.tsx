@@ -3,9 +3,12 @@ import type { ChangeEvent, ReactNode } from "react"
 import {
   Boxes,
   Cpu,
+  FileCode2,
   FileOutput,
   FlaskConical,
   ListChecks,
+  ListOrdered,
+  Loader2,
   Package,
   Plus,
   Route,
@@ -29,6 +32,7 @@ import {
   defaultMaterial,
   defaultModelCopy,
   defaultProcess,
+  defaultProgram,
   defaultStock,
   defaultTask,
   defaultTool,
@@ -49,6 +53,8 @@ function CollectionSection({
   onAdd,
   addTitle,
   extraAction,
+  busyLabel,
+  addDisabled = false,
 }: {
   collection: CollectionKey
   title: string
@@ -57,6 +63,8 @@ function CollectionSection({
   onAdd: () => void
   addTitle: string
   extraAction?: ReactNode
+  busyLabel?: string
+  addDisabled?: boolean
 }) {
   const selection = useCamStore((state) => state.selection)
   const select = useCamStore((state) => state.select)
@@ -75,6 +83,7 @@ function CollectionSection({
             variant="ghost"
             size="icon-xs"
             onClick={onAdd}
+            disabled={addDisabled}
             title={addTitle}
             aria-label={addTitle}
           >
@@ -82,6 +91,16 @@ function CollectionSection({
           </Button>
         </div>
       </div>
+      {busyLabel ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-1.5 px-2 py-0.5 text-[11px] text-muted-foreground"
+        >
+          <Loader2 className="size-3 shrink-0 animate-spin" />
+          <span className="truncate">{busyLabel}</span>
+        </div>
+      ) : null}
       {items.length === 0 ? (
         <p className="px-2 py-0.5 text-[11px] text-muted-foreground/60">Empty</p>
       ) : (
@@ -116,11 +135,114 @@ function CollectionSection({
   )
 }
 
+function GCodeSection() {
+  const assets = useCamStore((state) => state.assets)
+  const uploading = useCamStore((state) => state.uploadingGcode)
+  const visibleBackplot = useCamStore((state) => state.visibleBackplot)
+  const backplotLoading = useCamStore((state) => state.backplotLoading)
+  const uploadGCode = useCamStore((state) => state.uploadGCode)
+  const showBackplot = useCamStore((state) => state.showBackplot)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+
+  const gcodeAssets = assets.filter((asset) => asset.kind === "gcode")
+
+  const handleFile = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ""
+    if (file) {
+      void uploadGCode(file)
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-1 px-2 py-1.5">
+      <div className="flex items-center justify-between px-1 py-0.5">
+        <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+          <FileCode2 className="size-3.5" />
+          G-code
+          <span className="font-normal text-muted-foreground/60">{gcodeAssets.length}</span>
+        </div>
+        <div className="flex items-center gap-0.5">
+          <input
+            ref={inputRef}
+            type="file"
+            accept=".nc,.ngc,.gcode,.gco,.tap,.cnc"
+            className="hidden"
+            onChange={handleFile}
+          />
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            onClick={() => inputRef.current?.click()}
+            disabled={uploading !== null}
+            title={
+              uploading
+                ? `Uploading ${uploading}...`
+                : "Import G-code file (NC, NGC, GCODE, TAP)"
+            }
+            aria-label={uploading ? "Uploading G-code file" : "Import G-code file"}
+            aria-busy={uploading !== null}
+          >
+            {uploading ? <Loader2 className="animate-spin" /> : <Upload />}
+          </Button>
+        </div>
+      </div>
+      {uploading ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-1.5 px-2 py-0.5 text-[11px] text-muted-foreground"
+        >
+          <Loader2 className="size-3 shrink-0 animate-spin" />
+          <span className="truncate">Uploading {uploading}...</span>
+        </div>
+      ) : null}
+      {gcodeAssets.length === 0 ? (
+        <p className="px-2 py-0.5 text-[11px] text-muted-foreground/60">
+          Upload .nc / .gcode to backplot
+        </p>
+      ) : (
+        <div className="flex flex-col gap-0.5">
+          {gcodeAssets.map((asset) => {
+            const active = visibleBackplot === asset.id
+            const loading = backplotLoading === asset.id
+            const meta = asset.meta
+            return (
+              <button
+                key={asset.id}
+                type="button"
+                onClick={() => void showBackplot(asset.id)}
+                disabled={loading}
+                className={cn(
+                  "flex w-full flex-col rounded-md px-2 py-1 text-left transition-colors hover:bg-sidebar-accent/60 disabled:opacity-70",
+                  active
+                    ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                    : "text-sidebar-foreground/80",
+                )}
+              >
+                <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-medium">
+                  {loading ? <Loader2 className="size-3 shrink-0 animate-spin" /> : null}
+                  <span className="truncate">{asset.filename}</span>
+                </span>
+                <span className="truncate text-[10px] text-muted-foreground">
+                  {meta.move_count ?? 0} moves · {meta.line_count ?? 0} lines
+                  {(meta.tool_count ?? 0) > 0 ? ` · ${meta.tool_count} tools` : ""}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function Sidebar() {
   const doc = useCamStore((state) => state.doc)
   const toolpathList = useCamStore((state) => state.toolpathList)
   const addItem = useCamStore((state) => state.addItem)
   const uploadModel = useCamStore((state) => state.uploadModel)
+  const uploadingModel = useCamStore((state) => state.uploadingModel)
   const uploadInputRef = useRef<HTMLInputElement | null>(null)
 
   const handleModelFile = (event: ChangeEvent<HTMLInputElement>) => {
@@ -132,6 +254,7 @@ export function Sidebar() {
   }
 
   const addModel = () => {
+    if (uploadingModel) return
     const copy = defaultModelCopy(doc)
     if (copy) {
       addItem("models", copy, "model")
@@ -168,6 +291,8 @@ export function Sidebar() {
             addTitle={
               Object.keys(doc.models).length > 0 ? "Add model copy" : "Import model file"
             }
+            addDisabled={uploadingModel !== null}
+            busyLabel={uploadingModel ? `Uploading ${uploadingModel}...` : undefined}
             extraAction={
               <>
                 <input
@@ -181,10 +306,16 @@ export function Sidebar() {
                   variant="ghost"
                   size="icon-xs"
                   onClick={() => uploadInputRef.current?.click()}
-                  title="Import model file (STL, DXF, SVG)"
-                  aria-label="Import model file"
+                  disabled={uploadingModel !== null}
+                  title={
+                    uploadingModel
+                      ? `Uploading ${uploadingModel}...`
+                      : "Import model file (STL, DXF, SVG)"
+                  }
+                  aria-label={uploadingModel ? "Uploading model file" : "Import model file"}
+                  aria-busy={uploadingModel !== null}
                 >
-                  <Upload />
+                  {uploadingModel ? <Loader2 className="animate-spin" /> : <Upload />}
                 </Button>
               </>
             }
@@ -295,6 +426,18 @@ export function Sidebar() {
             onAdd={() => addItem("toolpaths", defaultToolpath(doc), "toolpath")}
             addTitle="Add toolpath"
           />
+          <CollectionSection
+            collection="programs"
+            title="Programs"
+            icon={ListOrdered}
+            items={Object.keys(doc.programs).map((name) => ({
+              name,
+              subtitle: `${doc.programs[name].items.length} toolpaths`,
+            }))}
+            onAdd={() => addItem("programs", defaultProgram(doc), "program")}
+            addTitle="Add program"
+          />
+          <GCodeSection />
           <CollectionSection
             collection="export_settings"
             title="Export settings"

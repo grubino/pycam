@@ -1,3 +1,7 @@
+import { useState } from "react"
+import { Save } from "lucide-react"
+
+import { Button } from "@/components/ui/button"
 import {
   CheckListField,
   FormSection,
@@ -5,6 +9,7 @@ import {
   SelectField,
   SwitchField,
 } from "@/components/fields"
+import { CustomPresetList, SavePresetDialog } from "@/features/PresetDialogs"
 import type {
   GridDirection,
   MillingStyle,
@@ -15,6 +20,8 @@ import type {
   SpiralDirection,
 } from "@/api/types"
 import { useCamStore } from "@/store/camStore"
+
+const NONE = "__none__"
 
 const STRATEGY_OPTIONS = [
   { value: "slice", label: "Slice removal (Push Cutter)" },
@@ -54,17 +61,79 @@ const POCKETING_OPTIONS = [
 export function ProcessEditor({ name }: { name: string }) {
   const process = useCamStore((state) => state.doc.processes[name])
   const models = useCamStore((state) => state.doc.models)
+  const library = useCamStore((state) => state.library)
   const updateItem = useCamStore((state) => state.updateItem)
+  const createProcessPreset = useCamStore((state) => state.createProcessPreset)
+  const [presetOpen, setPresetOpen] = useState(false)
+  const [presetSaving, setPresetSaving] = useState(false)
   if (!process) return null
 
   const patch = (partial: Partial<ProcessDef>) => {
     updateItem("processes", name, { ...process, ...partial })
   }
 
+  const processPresets = library?.processes ?? {}
+  const customPresets = library?.custom?.processes ?? []
+  const customSet = new Set(customPresets)
+  const presetOptions = [
+    { value: NONE, label: "Load preset..." },
+    ...Object.keys(processPresets).map((preset) => ({
+      value: preset,
+      label: customSet.has(preset) ? `${preset} (custom)` : preset,
+    })),
+  ]
+  const applyPreset = (presetName: string) => {
+    const preset = processPresets[presetName]
+    if (preset) {
+      updateItem("processes", name, { ...preset })
+    }
+  }
+  const handleSavePreset = async (presetName: string) => {
+    if (presetSaving) return
+    setPresetSaving(true)
+    const saved = await createProcessPreset(presetName, process)
+    setPresetSaving(false)
+    if (saved) setPresetOpen(false)
+  }
+
   const showPattern = process.strategy === "slice" || process.strategy === "surface"
 
   return (
     <div className="flex flex-col gap-6">
+      <FormSection title="Presets">
+        <SelectField
+          label="Process presets"
+          value={NONE}
+          options={presetOptions}
+          onChange={(value) => {
+            if (value !== NONE) applyPreset(value)
+          }}
+          description="Copies the preset strategy and cutting parameters into this process."
+        />
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => setPresetOpen(true)}
+          title="Save the current process settings as a reusable preset"
+        >
+          <Save data-icon="inline-start" />
+          Save current as preset
+        </Button>
+        <CustomPresetList kind="processes" ids={customPresets} />
+      </FormSection>
+      {presetOpen ? (
+        <SavePresetDialog
+          open
+          title="Save process preset"
+          description="Save this process's strategy, step-down, overlap and pattern settings to your custom preset library."
+          defaultName={name}
+          saving={presetSaving}
+          onCancel={() => {
+            if (!presetSaving) setPresetOpen(false)
+          }}
+          onSave={(presetName) => void handleSavePreset(presetName)}
+        />
+      ) : null}
       <FormSection title="Strategy">
         <SelectField
           label="Strategy"

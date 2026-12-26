@@ -6,6 +6,7 @@ import type {
   MaterialDef,
   ModelDef,
   ProcessDef,
+  ProgramDef,
   ProjectDoc,
   StockDef,
   TaskDef,
@@ -91,6 +92,9 @@ export function defaultMachine(): MachineDef {
     spindle_speed_min: 10000,
     spindle_speed_max: 24000,
     max_feed: 3000,
+    rapid_feed: 5000,
+    acceleration: 500,
+    tool_change_time: 10,
     dialect: "linuxcnc",
     units: "metric_mm",
     description: "Desktop 3-axis CNC router",
@@ -114,6 +118,13 @@ export function defaultToolpath(doc: ProjectDoc): ToolpathDef {
   }
 }
 
+export function defaultProgram(doc: ProjectDoc): ProgramDef {
+  return {
+    items: Object.keys(doc.toolpaths),
+    comment: "",
+  }
+}
+
 export function defaultExportSettings(): ExportSettingsDef {
   return {
     gcode: {
@@ -127,11 +138,12 @@ export function defaultExportSettings(): ExportSettingsDef {
 }
 
 export function defaultExport(doc: ProjectDoc): ExportDef {
+  const firstMachine = Object.values(doc.machines)[0]
   return {
     source: { type: "toolpath", items: Object.keys(doc.toolpaths).slice(0, 1) },
     format: {
       type: "gcode",
-      dialect: "linuxcnc",
+      dialect: firstMachine?.dialect ?? "linuxcnc",
       filetype: null,
       comment: "",
       export_settings: firstKey(doc.export_settings) || null,

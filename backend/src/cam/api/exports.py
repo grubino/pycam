@@ -9,13 +9,14 @@ from fastapi.responses import FileResponse
 
 from cam.api.common import get_job_manager, get_project_record, get_store
 from cam.domain import FormatType, ProjectDoc
+from cam.executor import GCODE_EXTENSIONS
 
 router = APIRouter(prefix="/api/projects/{project_id}/exports", tags=["exports"])
 
 
 def _export_extension(export_def) -> str:
     if export_def.format.type == FormatType.GCODE:
-        return ".ngc"
+        return GCODE_EXTENSIONS.get(export_def.format.dialect, ".ngc")
     return ".stl"
 
 
@@ -51,6 +52,7 @@ def download_export(project_id: str, export_name: str, request: Request):
     if not path.exists():
         raise HTTPException(status_code=404,
                             detail="Export '{}' has not been generated yet".format(export_name))
-    media_type = "text/plain" if extension == ".ngc" else "model/stl"
+    media_type = ("text/plain" if export_def.format.type == FormatType.GCODE
+                  else "model/stl")
     return FileResponse(path, media_type=media_type,
                         filename=_download_filename(export_name, extension))

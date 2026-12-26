@@ -1,0 +1,18 @@
+services:
+  pycam-web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    image: pycam-web:local
+    ports:
+      - "8000:8000"
+    environment:
+      CAM_DATA_DIR: /data
+      CAM_STATIC_DIR: /app/static
+      CAM_GEOMETRY_CACHE_MB: "64"
+    volumes:
+      - pycam-data:/data
+    restart: unless-stopped
+
+volumes:
+  pycam-data:

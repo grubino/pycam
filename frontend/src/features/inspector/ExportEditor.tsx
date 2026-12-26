@@ -7,6 +7,7 @@ import { useCamStore } from "@/store/camStore"
 
 const SOURCE_TYPE_OPTIONS = [
   { value: "toolpath", label: "Toolpath(s)" },
+  { value: "program", label: "Program(s)" },
   { value: "model", label: "Model(s)" },
 ]
 
@@ -15,7 +16,11 @@ const FORMAT_TYPE_OPTIONS = [
   { value: "model", label: "Model" },
 ]
 
-const DIALECT_OPTIONS = [{ value: "linuxcnc", label: "LinuxCNC" }]
+const DIALECT_OPTIONS = [
+  { value: "linuxcnc", label: "LinuxCNC" },
+  { value: "grbl", label: "GRBL" },
+  { value: "marlin", label: "Marlin" },
+]
 const FILETYPE_OPTIONS = [{ value: "stl", label: "STL" }]
 const NONE_VALUE = "__none__"
 
@@ -44,12 +49,17 @@ export function ExportEditor({ name }: { name: string }) {
     if (type === "model") {
       patchFormat({ type, filetype: "stl" })
     } else {
-      patchFormat({ type, dialect: "linuxcnc" })
+      const firstMachine = Object.values(doc.machines)[0]
+      patchFormat({ type, dialect: firstMachine?.dialect ?? "linuxcnc" })
     }
   }
 
   const availableItems =
-    exportDef.source.type === "toolpath" ? Object.keys(doc.toolpaths) : Object.keys(doc.models)
+    exportDef.source.type === "toolpath"
+      ? Object.keys(doc.toolpaths)
+      : exportDef.source.type === "program"
+        ? Object.keys(doc.programs)
+        : Object.keys(doc.models)
   const settingsOptions = [
     { value: NONE_VALUE, label: "None" },
     ...Object.keys(doc.export_settings).map((item) => ({ value: item, label: item })),
@@ -70,14 +80,22 @@ export function ExportEditor({ name }: { name: string }) {
           }
         />
         <CheckListField
-          label={exportDef.source.type === "toolpath" ? "Toolpaths" : "Models"}
+          label={
+            exportDef.source.type === "toolpath"
+              ? "Toolpaths"
+              : exportDef.source.type === "program"
+                ? "Programs"
+                : "Models"
+          }
           options={availableItems}
           selected={exportDef.source.items}
           onChange={(items) => patchSource({ items })}
           emptyText={
             exportDef.source.type === "toolpath"
               ? "Create a toolpath first"
-              : "Import a model first"
+              : exportDef.source.type === "program"
+                ? "Create a program first"
+                : "Import a model first"
           }
         />
       </FormSection>

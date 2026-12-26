@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import re
+
 import yaml
-from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, ValidationError
 
 from cam.api.common import get_project_record, get_store
 from cam.domain import ProjectDoc
+from cam.library import get_project_template
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
 
 class ProjectCreate(BaseModel):
-    name: str = "Untitled"
+    name: str | None = None
     doc: ProjectDoc | None = None
+    template: str | None = None
 
 
 class ProjectUpdate(BaseModel):
@@ -30,7 +34,21 @@ def list_projects(request: Request):
 @router.post("", status_code=201)
 def create_project(payload: ProjectCreate, request: Request):
     store = get_store(request)
-    return store.create_project(payload.name, payload.doc or ProjectDoc())
+    if payload.template is not None and payload.doc is not None:
+        raise HTTPException(status_code=400,
+                            detail="Provide either 'template' or 'doc', not both")
+    name = payload.name
+    if payload.template is not None:
+        template = get_project_template(payload.template, store.list_library_items())
+        if template is None:
+            raise HTTPException(status_code=404,
+                                detail="Unknown project template: {}".format(payload.template))
+        doc = ProjectDoc.model_validate(template["doc"])
+        if not name:
+            name = template.get("name") or "Untitled"
+    else:
+        doc = payload.doc or ProjectDoc()
+    return store.create_project(name or "Untitled", doc)
 
 
 @router.post("/import-yaml", status_code=201)
@@ -55,6 +73,21 @@ async def import_yaml_flow(request: Request, file: UploadFile = File(...),
 @router.get("/{project_id}")
 def get_project(project_id: str, request: Request):
     return get_project_record(get_store(request), project_id)
+
+
+@router.get("/{project_id}/export-yaml")
+def export_project_yaml(project_id: str, request: Request):
+    """Export a project document as a legacy-compatible YAML flow file."""
+    record = get_project_record(get_store(request), project_id)
+    doc = ProjectDoc.model_validate(record["doc"])
+    content = yaml.safe_dump(doc.model_dump(mode="json"), sort_keys=False,
+                             allow_unicode=True)
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", record["name"]).strip("_.") \
+        or "project"
+    return Response(
+        content=content, media_type="application/x-yaml; charset=utf-8",
+        headers={"Content-Disposition":
+                 'attachment; filename="{}.yaml"'.format(safe_name)})
 
 
 @router.put("/{project_id}")

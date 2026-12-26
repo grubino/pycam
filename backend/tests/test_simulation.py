@@ -271,3 +271,127 @@ def test_library_and_advisor_api(client, tmp_path):
                                   "machine": "missing"}).status_code == 404
     assert client.post(url, json={"tool": "tool1", "material": "aluminum_6061",
                                   "operation": "polishing"}).status_code == 400
+
+
+def test_verification_report_json_and_html(client, tmp_path):
+    stl = tmp_path / "box20.stl"
+    _write_box_stl(stl, 20, 20, 5)
+    project_id = _create_and_generate(client, _surface_doc(stl))
+    renamed = client.put(
+        "/api/projects/{}".format(project_id), json={"name": "box & <report>"})
+    assert renamed.status_code == 200, renamed.text
+    url = "/api/projects/{}/reports/verification".format(project_id)
+    payload = {"toolpath": "tp1", "stock": "stock1"}
+
+    response = client.post(url + "?format=json", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.headers["content-disposition"] == (
+        'attachment; filename="box_report_tp1_verification.json"')
+    report = response.json()
+    assert report["report_type"] == "verification"
+    assert report["report_version"] == 1
+    assert report["application"]["name"] == "PyCAM Web"
+    assert report["project"]["id"] == project_id
+    assert report["project"]["name"] == "box & <report>"
+    assert report["project"]["revision"] >= 1
+    assert report["generated_at"]
+    assert report["toolpath"]["name"] == "tp1"
+    assert report["toolpath"]["stats"]["move_count"] > 0
+    setup = report["setup"]
+    assert setup["tool"]["name"] == "tool1"
+    assert setup["tool"]["diameter"] == 4
+    assert setup["tool"]["flutes"] == 2
+    assert setup["process"]["strategy"] == "surface"
+    assert setup["machine"]["name"] == "small_mill"
+    assert setup["material"]["name"] == "aluminum_6061"
+    assert report["stock"]["name"] == "stock1"
+    assert report["stock"]["material"] == "aluminum_6061"
+    assert report["stock"]["bounds"]["min"] == [-1.0, -1.0, 0.0]
+    simulation = report["simulation"]
+    assert "heights" not in simulation
+    assert simulation["parameters"]["tolerance"] == 0.5
+    assert simulation["parameters"]["models"] == ["model1"]
+    assert simulation["verification"]["passed"] is True
+    assert simulation["stats"]["removed_volume"] == pytest.approx(
+        22 * 22 * 1, rel=0.05)
+    assert report["summary"]["passed"] is True
+    assert report["summary"]["verification_passed"] is True
+    assert report["summary"]["machine_fits"] is True
+    assert report["summary"]["warnings"] == []
+    assert report["timeline"]["machine"] == "small_mill"
+    assert report["timeline"]["total_seconds"] > 0
+    assert report["timeline"]["cutting_seconds"] > 0
+
+    html_response = client.post(url + "?format=html", json=payload)
+    assert html_response.status_code == 200, html_response.text
+    assert html_response.headers["content-type"].startswith("text/html")
+    assert html_response.headers["content-disposition"] == (
+        'attachment; filename="box_report_tp1_verification.html"')
+    page = html_response.text
+    assert "<!doctype html>" in page
+    assert "<title>Verification Report — box &amp; &lt;report&gt;</title>" in page
+    assert "box &amp; &lt;report&gt;" in page
+    assert "box & <report>" not in page
+    assert "PASSED" in page
+    assert "FITS" in page
+    assert "small_mill" in page
+    assert "stock1" in page
+    assert "Kinematics timeline" in page
+    assert "Verification Report" in page
+
+
+def test_verification_report_machine_warnings_and_validation(client, tmp_path):
+    stl = tmp_path / "box20.stl"
+    _write_box_stl(stl, 20, 20, 5)
+    project_id = _create_and_generate(client, _surface_doc(stl, machine="tiny_mill"))
+    url = "/api/projects/{}/reports/verification".format(project_id)
+    response = client.post(url + "?format=json",
+                           json={"toolpath": "tp1", "stock": "stock1"})
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["summary"]["verification_passed"] is True
+    assert report["summary"]["machine_fits"] is False
+    assert report["summary"]["passed"] is False
+    assert any("work envelope exceeded" in warning
+               for warning in report["summary"]["warnings"])
+    html_response = client.post(url, json={"toolpath": "tp1", "stock": "stock1"})
+    assert html_response.status_code == 200
+    assert "EXCEEDS" in html_response.text
+    assert "REVIEW REQUIRED" in html_response.text
+
+    assert client.post(url, json={"toolpath": "missing",
+                                  "stock": "stock1"}).status_code == 404
+    assert client.post(url, json={"toolpath": "tp1",
+                                  "stock": "missing"}).status_code == 400
+    assert client.post(url, json={"toolpath": "tp1", "stock": "stock1",
+                                  "tolerance": -1}).status_code == 400
+    assert client.post(url, json={"toolpath": "tp1", "stock": "stock1",
+                                  "resolution": 0}).status_code == 400
+    assert client.post(url, json={"toolpath": "tp1", "stock": "stock1",
+                                  "machine": "missing"}).status_code == 400
+    assert client.post(url + "?format=pdf",
+                       json={"toolpath": "tp1", "stock": "stock1"}).status_code == 422
+
+    # no machine assigned -> machine check reported as not checked
+    doc = _surface_doc(stl)
+    doc["tasks"]["task1"].pop("machine")
+    response = client.post("/api/projects", json={"name": "nomachine", "doc": doc})
+    other_id = response.json()["id"]
+    response = client.post("/api/projects/{}/toolpaths/tp1/generate".format(other_id))
+    assert response.json()["status"] == "completed"
+    report = client.post(
+        "/api/projects/{}/reports/verification?format=json".format(other_id),
+        json={"toolpath": "tp1", "stock": "stock1"}).json()
+    assert report["summary"]["machine_fits"] is None
+    assert report["summary"]["passed"] is True
+    assert report["timeline"]["machine"] is None
+
+    # report requires a generated toolpath
+    fresh = client.post("/api/projects", json={"name": "fresh",
+                                               "doc": _surface_doc(stl)}).json()["id"]
+    response = client.post(
+        "/api/projects/{}/reports/verification".format(fresh),
+        json={"toolpath": "tp1", "stock": "stock1"})
+    assert response.status_code == 409
+    assert "not been generated" in response.json()["detail"]

@@ -8,8 +8,8 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from cam import __version__
-from cam.api import (assets, exports, jobs, library, models, projects, simulations,
-                     toolpaths)
+from cam.api import (assets, exports, jobs, library, models, projects, reports, simulations,
+                     timeline, toolpaths)
 from cam.engine.cutters import CylindricalCutter, SphericalCutter, ToroidalCutter
 from cam.engine.importers import SUPPORTED_EXTENSIONS
 from cam.jobs import JobManager
@@ -62,6 +62,8 @@ def create_app(store: Store | None = None, data_dir: str | Path | None = None) -
         lifespan=lifespan,
     )
     app.state.store = store
+    store.reconcile_orphaned_jobs()
+    store.prune_jobs()
     app.state.jobs = JobManager(store)
 
     @app.get("/api/health")
@@ -84,6 +86,8 @@ def create_app(store: Store | None = None, data_dir: str | Path | None = None) -
     app.include_router(models.router)
     app.include_router(library.router)
     app.include_router(simulations.router)
+    app.include_router(reports.router)
+    app.include_router(timeline.router)
     app.include_router(toolpaths.router)
     app.include_router(exports.router)
     app.include_router(jobs.router)

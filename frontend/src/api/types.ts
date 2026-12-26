@@ -10,6 +10,7 @@ export type CollectionKey =
   | "stock"
   | "tasks"
   | "toolpaths"
+  | "programs"
   | "export_settings"
   | "exports"
 
@@ -43,7 +44,7 @@ export type ModelScaleTarget = "factor" | "size"
 export type PositionShiftTarget = "distance" | "align_min" | "align_max" | "center"
 export type ToolpathSourceType = "task" | "copy"
 export type ToolpathTransformationAction = "crop" | "clone" | "shift"
-export type GCodeDialect = "linuxcnc"
+export type GCodeDialect = "linuxcnc" | "grbl" | "marlin"
 export type FormatType = "gcode" | "model"
 export type FileType = "stl"
 export type LengthUnit = "metric_mm" | "imperial_inch"
@@ -165,6 +166,9 @@ export interface MachineDef {
   spindle_speed_min: number
   spindle_speed_max: number
   max_feed: number
+  rapid_feed: number
+  acceleration: number | null
+  tool_change_time: number
   dialect: GCodeDialect
   units: LengthUnit
   description: string
@@ -215,6 +219,11 @@ export interface ToolpathDef {
   transformations: ToolpathTransformation[]
 }
 
+export interface ProgramDef {
+  items: string[]
+  comment: string
+}
+
 export interface CornerStyleSettings {
   mode: ToolpathPathMode
   motion_tolerance: number
@@ -247,7 +256,7 @@ export interface ExportTarget {
 }
 
 export interface ExportSource {
-  type: "toolpath" | "model"
+  type: "toolpath" | "model" | "program"
   items: string[]
 }
 
@@ -264,6 +273,7 @@ export interface ProjectDoc {
   bounds: Record<string, BoundaryDef>
   tasks: Record<string, TaskDef>
   toolpaths: Record<string, ToolpathDef>
+  programs: Record<string, ProgramDef>
   export_settings: Record<string, ExportSettingsDef>
   exports: Record<string, ExportDef>
   machines: Record<string, MachineDef>
@@ -300,11 +310,30 @@ export type GeometryPayload =
   | { kind: "polygon"; bounds: GeometryBounds; polygons: { points: number[][]; closed: boolean }[] }
 
 export interface AssetMeta {
-  kind: "trimesh" | "polygon"
+  kind: "trimesh" | "polygon" | "gcode"
   bounds: GeometryBounds
   triangle_count?: number
   polygon_count?: number
   line_count?: number
+  command_count?: number
+  move_count?: number
+  rapid_moves?: number
+  cut_moves?: number
+  arc_count?: number
+  arc_segments?: number
+  dwell_count?: number
+  tool_changes?: number
+  tool_count?: number
+  tools?: number[]
+  feedrates?: number[]
+  units?: string
+  source_units?: string
+  cut_distance?: number
+  rapid_distance?: number
+  distance?: number
+  duration_minutes?: number
+  skipped_lines?: number
+  warnings?: string[]
 }
 
 export interface Asset {
@@ -330,11 +359,17 @@ export interface ToolpathStats {
 export interface JobResult {
   project_id: string
   toolpath?: string
+  stock?: string
   export?: string
   filename?: string
   size?: number
   media_type?: string
   stats?: ToolpathStats
+  verification?: SimulationVerification
+  reused?: boolean
+  report_id?: string
+  format?: "html" | "json"
+  reused_simulation?: boolean
 }
 
 export interface Job {
@@ -380,10 +415,27 @@ export interface EngineInfo {
 
 export type OperationKind = "roughing" | "finishing" | "engraving"
 
+export interface ProjectTemplate {
+  name: string
+  description: string
+  notes: string[]
+  doc: ProjectDoc
+}
+
+export interface LibraryCustom {
+  machines: string[]
+  materials: string[]
+  processes: string[]
+  templates: string[]
+}
+
 export interface LibraryPresets {
   machines: Record<string, MachineDef>
   materials: Record<string, MaterialDef>
+  processes?: Record<string, ProcessDef>
   operations: OperationKind[]
+  templates: Record<string, ProjectTemplate>
+  custom?: LibraryCustom
 }
 
 export interface AdvisorResult {
@@ -475,4 +527,108 @@ export interface SimulationResult {
   heights: number[]
   stats: SimulationStats
   verification: SimulationVerification
+}
+
+export type TimelineSegmentKind = "cut" | "rapid" | "dwell" | "tool_change"
+
+export interface TimelineMachineParams {
+  rapid_feed: number
+  acceleration: number | null
+  tool_change_time: number
+}
+
+export interface TimelineToolInfo {
+  name: string | null
+  shape: ToolShape
+  radius: number
+  diameter: number
+  toroid_radius: number | null
+  height: number
+  tool_id: number
+}
+
+export interface TimelineSegment {
+  kind: TimelineSegmentKind
+  start: number
+  end: number
+  duration: number
+  feedrate: number | null
+  tool_id: number | null
+  from: [number, number, number]
+  to: [number, number, number]
+}
+
+export interface TimelineResult {
+  toolpath: string
+  machine: string | null
+  machine_params: TimelineMachineParams
+  tool: TimelineToolInfo | null
+  tools: Record<string, TimelineToolInfo>
+  program?: string
+  items?: string[]
+  safety_height: number
+  safety_height_source: "derived" | "request"
+  total_seconds: number
+  cutting_seconds: number
+  rapid_seconds: number
+  dwell_seconds: number
+  tool_change_seconds: number
+  tool_changes: number
+  distance: number
+  move_count: number
+  segments: TimelineSegment[]
+}
+
+export interface MachineTimelineSummary {
+  machine: string
+  fits: boolean
+  violations: MachineCheckViolation[]
+  work_origin: number[]
+  work_area: number[]
+  safety_height: number
+  total_seconds: number
+  cutting_seconds: number
+  rapid_seconds: number
+  dwell_seconds: number
+  tool_change_seconds: number
+  tool_changes: number
+  distance: number
+  move_count: number
+}
+
+export interface TimelineComparison {
+  toolpath: string
+  machines: string[]
+  safety_height: number | null
+  results: MachineTimelineSummary[]
+}
+
+export interface GCodeSummary {
+  line_count: number
+  command_count: number
+  move_count: number
+  rapid_moves: number
+  cut_moves: number
+  arc_count: number
+  arc_segments: number
+  dwell_count: number
+  tool_changes: number
+  tool_count: number
+  tools: number[]
+  feedrates: number[]
+  units: string
+  source_units: string
+  cut_distance: number
+  rapid_distance: number
+  skipped_lines: number
+  warnings: string[]
+}
+
+export interface GCodeBackplot {
+  asset_id: string
+  filename: string
+  moves: ToolpathStep[]
+  stats: ToolpathStats
+  summary: GCodeSummary
+  timeline: TimelineResult
 }

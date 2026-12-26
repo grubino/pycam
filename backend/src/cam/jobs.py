@@ -1,4 +1,4 @@
-"""Background job execution for toolpath generation and exports.
+"""Background job execution for toolpaths, exports, simulations and reports.
 
 Jobs are recorded in the SQLite store and - unless ``CAM_SYNC_JOBS=1`` is set -
 executed in a separate ``spawn``ed worker process so that CPU-heavy
@@ -11,13 +11,18 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import signal
 import threading
 import time
+import uuid
 
 from cam.domain import ProjectDoc
-from cam.errors import InvalidDataError
+from cam.errors import AbortOperationException, InvalidDataError
 from cam.executor import (ExecutionContext, ProgressReporter, generate_task_toolpath,
                           resolve_toolpath, run_export, serialize_toolpath)
+from cam.reports import (build_verification_report, render_verification_report,
+                         verification_report_filename)
+from cam.simulation_service import simulate_or_reuse
 from cam.storage import Store
 
 
@@ -33,7 +38,7 @@ def _asset_resolver(store):
     return resolve
 
 
-def execute_job(store, kind, payload, report=None):
+def execute_job(store, kind, payload, report=None, job_id=None):
     """Execute a job synchronously (used by worker processes and sync mode)."""
     project_id = payload.get("project_id")
     record = store.get_project(project_id)
@@ -48,6 +53,13 @@ def execute_job(store, kind, payload, report=None):
 
     progress = ProgressReporter(progress_callback)
 
+    def ensure_active():
+        if job_id is None:
+            return
+        current = store.get_job(job_id)
+        if current is None or current["status"] in ("completed", "failed", "cancelled"):
+            raise AbortOperationException("Job was cancelled")
+
     if kind == "generate_toolpath":
         toolpath_name = payload.get("toolpath")
         task_name = payload.get("task")
@@ -60,6 +72,7 @@ def execute_job(store, kind, payload, report=None):
         else:
             raise InvalidDataError("Generate job requires 'toolpath' or 'task'")
         toolpath_data = serialize_toolpath(toolpath)
+        ensure_active()
         store.save_toolpath(project_id, result_name, toolpath_data)
         return {"project_id": project_id, "toolpath": result_name,
                 "stats": toolpath_data["stats"]}
@@ -68,10 +81,83 @@ def execute_job(store, kind, payload, report=None):
         result = run_export(ctx, export_name, progress)
         extension = "." + result.filename.rsplit(".", 1)[-1] if "." in result.filename else ""
         target_path = store.export_file_path(project_id, export_name, extension)
+        ensure_active()
         target_path.write_bytes(result.content)
         return {"project_id": project_id, "export": export_name,
                 "filename": result.filename, "size": len(result.content),
                 "media_type": result.media_type}
+    elif kind == "simulate_toolpath":
+        toolpath_name = payload.get("toolpath")
+        stock_name = payload.get("stock")
+        stored = store.get_toolpath(project_id, toolpath_name)
+        if stored is None:
+            raise InvalidDataError(
+                "Toolpath '{}' has not been generated yet".format(toolpath_name))
+        result, _, reused = simulate_or_reuse(
+            store, ctx, record, toolpath_name, stored, stock_name,
+            resolution=payload.get("resolution"), tolerance=payload.get("tolerance"),
+            models=payload.get("models"), machine_name=payload.get("machine"),
+            progress=progress, before_store=ensure_active)
+        return {
+            "project_id": project_id,
+            "toolpath": toolpath_name,
+            "stock": stock_name,
+            "reused": reused,
+            "stats": result.get("stats", {}),
+            "verification": result.get("verification", {}),
+        }
+    elif kind == "verification_report":
+        toolpath_name = payload.get("toolpath")
+        stock_name = payload.get("stock")
+        output_format = payload.get("format", "html")
+        if output_format not in ("html", "json"):
+            raise InvalidDataError(
+                "Unsupported verification report format: {}".format(output_format))
+        stored = store.get_toolpath(project_id, toolpath_name)
+        if stored is None:
+            raise InvalidDataError(
+                "Toolpath '{}' has not been generated yet".format(toolpath_name))
+
+        def simulation_progress(percent=None, message=None, **kwargs):
+            if report:
+                mapped = None if percent is None else min(80.0, 0.8 * float(percent))
+                report(percent=mapped, message=message)
+
+        simulation, _, reused_simulation = simulate_or_reuse(
+            store, ctx, record, toolpath_name, stored, stock_name,
+            resolution=payload.get("resolution"), tolerance=payload.get("tolerance"),
+            models=payload.get("models"), machine_name=payload.get("machine"),
+            progress=ProgressReporter(simulation_progress), before_store=ensure_active)
+        ensure_active()
+        if report:
+            report(percent=85, message="Building verification report")
+        verification_report = build_verification_report(
+            ctx, record, toolpath_name, stored, stock_name,
+            resolution=payload.get("resolution"), tolerance=payload.get("tolerance"),
+            models=payload.get("models"), machine_name=payload.get("machine"),
+            simulation=simulation)
+        content, media_type, extension = render_verification_report(
+            verification_report, output_format)
+        filename = verification_report_filename(
+            record["name"], toolpath_name, output_format)
+        report_id = job_id or uuid.uuid4().hex
+        report_path = store.report_file_path(project_id, report_id, "." + extension)
+        ensure_active()
+        temporary = report_path.with_name(report_path.name + ".tmp")
+        temporary.write_text(content, encoding="utf-8")
+        temporary.replace(report_path)
+        if report:
+            report(percent=95, message="Report saved")
+        return {
+            "project_id": project_id,
+            "toolpath": toolpath_name,
+            "report_id": report_id,
+            "format": output_format,
+            "filename": filename,
+            "size": len(content.encode("utf-8")),
+            "media_type": media_type,
+            "reused_simulation": reused_simulation,
+        }
     else:
         raise InvalidDataError("Unknown job kind: {}".format(kind))
 
@@ -87,7 +173,8 @@ def _make_reporter(store, job_id):
         state["last_update"] = now
         state["last_message"] = message
         try:
-            store.update_job(job_id, status="running", progress=percent, message=message)
+            store.update_job(job_id, status="running", progress=percent, message=message,
+                             only_if_active=True)
         except Exception:
             pass
 
@@ -96,17 +183,35 @@ def _make_reporter(store, job_id):
 
 def _worker_main(db_path, data_dir, job_id, kind, payload):
     """Entrypoint for the spawned worker process."""
+    def _handle_terminate(signum, frame):
+        raise KeyboardInterrupt("Worker terminated")
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_terminate)
+    except (ValueError, OSError):
+        pass
     store = Store(db_path, data_dir)
     try:
-        store.update_job(job_id, status="running", progress=0.0)
-        result = execute_job(store, kind, payload, _make_reporter(store, job_id))
+        store.update_job(job_id, status="running", progress=0.0, only_if_active=True)
+        result = execute_job(store, kind, payload, _make_reporter(store, job_id),
+                             job_id=job_id)
         store.update_job(job_id, status="completed", progress=100.0, message="Completed",
-                         result=result)
+                         result=result, only_if_active=True)
+    except KeyboardInterrupt:
+        return
     except Exception as exc:  # noqa: BLE001 - report any failure to the job record
+        current = None
+        try:
+            current = store.get_job(job_id)
+        except Exception:
+            pass
+        if current is not None and current["status"] == "cancelled":
+            return
         _log.exception("Job %s failed", job_id)
         try:
             store.update_job(job_id, status="failed",
-                             error=str(exc) or exc.__class__.__name__)
+                             error=str(exc) or exc.__class__.__name__,
+                             only_if_active=True)
         except Exception:
             pass
 
@@ -158,15 +263,18 @@ class JobManager:
 
     def _run_inline(self, job_id, kind, payload):
         try:
-            self.store.update_job(job_id, status="running", progress=0.0)
+            self.store.update_job(job_id, status="running", progress=0.0,
+                                  only_if_active=True)
             result = execute_job(self.store, kind, payload,
-                                 _make_reporter(self.store, job_id))
+                                 _make_reporter(self.store, job_id), job_id=job_id)
             self.store.update_job(job_id, status="completed", progress=100.0,
-                                  message="Completed", result=result)
+                                  message="Completed", result=result,
+                                  only_if_active=True)
         except Exception as exc:  # noqa: BLE001 - report any failure to the job record
             _log.exception("Job %s failed", job_id)
             self.store.update_job(job_id, status="failed",
-                                  error=str(exc) or exc.__class__.__name__)
+                                  error=str(exc) or exc.__class__.__name__,
+                                  only_if_active=True)
 
     def _watch_process(self, process, job_id):
         process.join()
@@ -177,7 +285,8 @@ class JobManager:
             self.store.update_job(
                 job_id, status="failed",
                 error="Worker process terminated unexpectedly (exit code {})".format(
-                    process.exitcode))
+                    process.exitcode),
+                only_if_active=True)
 
     def cancel(self, job_id):
         job = self.store.get_job(job_id)
@@ -191,6 +300,11 @@ class JobManager:
         if process is not None and process.is_alive():
             process.terminate()
             process.join(timeout=5)
+            if process.is_alive():
+                kill = getattr(process, "kill", None)
+                if kill is not None:
+                    kill()
+                    process.join(timeout=2)
         return self.store.get_job(job_id)
 
     def shutdown(self):
@@ -203,3 +317,8 @@ class JobManager:
                 process.terminate()
         for process in processes:
             process.join(timeout=5)
+            if process.is_alive():
+                kill = getattr(process, "kill", None)
+                if kill is not None:
+                    kill()
+                    process.join(timeout=2)

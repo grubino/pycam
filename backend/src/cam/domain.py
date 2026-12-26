@@ -81,6 +81,8 @@ class DistributionStrategy(str, Enum):
 
 class GCodeDialect(str, Enum):
     LINUXCNC = "linuxcnc"
+    GRBL = "grbl"
+    MARLIN = "marlin"
 
 
 class FormatType(str, Enum):
@@ -348,6 +350,9 @@ class MachineDef(BaseModel):
     spindle_speed_min: float = 0
     spindle_speed_max: float = 24000
     max_feed: float = 5000
+    rapid_feed: float = 5000
+    acceleration: float | None = None
+    tool_change_time: float = 10
     dialect: GCodeDialect = GCodeDialect.LINUXCNC
     units: LengthUnit = LengthUnit.METRIC_MM
     description: str = ""
@@ -362,6 +367,12 @@ class MachineDef(BaseModel):
             raise ValueError("Machine spindle_speed_min must not exceed spindle_speed_max")
         if self.max_feed <= 0:
             raise ValueError("Machine max_feed must be positive")
+        if self.rapid_feed <= 0:
+            raise ValueError("Machine rapid_feed must be positive")
+        if self.acceleration is not None and self.acceleration <= 0:
+            raise ValueError("Machine acceleration must be positive when set")
+        if self.tool_change_time < 0:
+            raise ValueError("Machine tool_change_time must not be negative")
         return self
 
 
@@ -448,6 +459,20 @@ class ToolpathDef(BaseModel):
     transformations: list[ToolpathTransformation] = Field(default_factory=list)
 
 
+class ProgramDef(BaseModel):
+    """An ordered sequence of toolpath definitions exported as one program."""
+
+    items: list[str] = Field(default_factory=list)
+    comment: str = ""
+
+    @model_validator(mode="after")
+    def _validate(self):
+        for item in self.items:
+            if not item or not item.strip():
+                raise ValueError("Program items must be non-empty toolpath names")
+        return self
+
+
 class CornerStyleSettings(BaseModel):
     mode: ToolpathPathMode = ToolpathPathMode.CORNER_STYLE_OPTIMIZE_TOLERANCE
     motion_tolerance: float = 0.0
@@ -485,7 +510,7 @@ class ExportSource(BaseModel):
 
     @model_validator(mode="after")
     def _validate(self):
-        if self.type not in ("toolpath", "model"):
+        if self.type not in ("toolpath", "model", "program"):
             raise ValueError("Unknown export source type: {}".format(self.type))
         return self
 
@@ -505,6 +530,7 @@ class ProjectDoc(BaseModel):
     bounds: dict[str, BoundaryDef] = Field(default_factory=dict)
     tasks: dict[str, TaskDef] = Field(default_factory=dict)
     toolpaths: dict[str, ToolpathDef] = Field(default_factory=dict)
+    programs: dict[str, ProgramDef] = Field(default_factory=dict)
     export_settings: dict[str, ExportSettingsDef] = Field(default_factory=dict)
     exports: dict[str, ExportDef] = Field(default_factory=dict)
     machines: dict[str, MachineDef] = Field(default_factory=dict)

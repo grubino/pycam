@@ -9,6 +9,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from cam.domain import ProjectDoc
 
 
@@ -86,17 +88,44 @@ class Store:
                     created_at TEXT NOT NULL,
                     UNIQUE(project_id, name)
                 );
+
+                CREATE TABLE IF NOT EXISTS simulations (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    signature TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(project_id, name)
+                );
+
+                CREATE TABLE IF NOT EXISTS library_items (
+                    kind TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (kind, id)
+                );
                 """
             )
 
     # ------------------------------------------------------------------ projects
 
     def _project_record(self, row):
+        raw_doc = json.loads(row["data"])
+        try:
+            doc = ProjectDoc.model_validate(raw_doc).model_dump(mode="json")
+        except ValidationError:
+            # Keep legacy or partially invalid documents usable while adding
+            # any collections introduced since the project was stored.
+            doc = {**ProjectDoc().model_dump(mode="json"), **raw_doc}
         return {
             "id": row["id"],
             "name": row["name"],
             "revision": row["revision"],
-            "doc": json.loads(row["data"]),
+            "doc": doc,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -146,6 +175,8 @@ class Store:
         with self._connect() as conn:
             conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
             conn.execute("DELETE FROM toolpaths WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM simulations WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM jobs WHERE project_id = ?", (project_id,))
         project_dir = self.data_dir / "projects" / project_id
         if project_dir.exists():
             for path in sorted(project_dir.rglob("*"), reverse=True):
@@ -226,7 +257,7 @@ class Store:
         return self.get_job(job_id)
 
     def update_job(self, job_id, status=None, progress=None, message=None, result=None,
-                   error=None):
+                   error=None, only_if_active=False):
         fields = []
         values = []
         if status is not None:
@@ -247,10 +278,14 @@ class Store:
         fields.append("updated_at = ?")
         values.append(_now())
         values.append(job_id)
+        query = "UPDATE jobs SET " + ", ".join(fields) + " WHERE id = ?"
+        if only_if_active:
+            # Worker progress/completion updates must not overwrite a job
+            # that was already cancelled (or finalized).
+            query += " AND status NOT IN ('completed', 'failed', 'cancelled')"
         with self._connect() as conn:
-            cursor = conn.execute("UPDATE jobs SET " + ", ".join(fields) + " WHERE id = ?",
-                                  values)
-            if cursor.rowcount == 0:
+            cursor = conn.execute(query, values)
+            if cursor.rowcount == 0 and not only_if_active:
                 raise KeyError(job_id)
         return self.get_job(job_id)
 
@@ -269,6 +304,26 @@ class Store:
                     (project_id,)).fetchall()
         return [self._job_record(row) for row in rows]
 
+    def reconcile_orphaned_jobs(
+            self,
+            error_message="Interrupted: server restarted while the job was running"):
+        """Mark queued/running jobs from a previous process as failed."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE jobs SET status = 'failed', message = 'Interrupted', "
+                "error = ?, updated_at = ? WHERE status IN ('queued', 'running')",
+                (error_message, _now()))
+            return cursor.rowcount
+
+    def prune_jobs(self, keep=200):
+        """Keep the newest ``keep`` jobs, deleting older terminal records."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM jobs WHERE status IN ('completed', 'failed', 'cancelled') "
+                "AND id NOT IN (SELECT id FROM jobs ORDER BY created_at DESC, rowid DESC "
+                "LIMIT ?)", (int(keep),))
+            return cursor.rowcount
+
     # ------------------------------------------------------------------ toolpaths
 
     def _toolpath_file(self, project_id, name):
@@ -276,9 +331,12 @@ class Store:
         return directory / _safe_filename(name, ".json")
 
     def save_toolpath(self, project_id, name, payload):
+        self.delete_simulation(project_id, name)
         path = self._toolpath_file(project_id, name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload))
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(payload), encoding="utf-8")
+        temporary.replace(path)
         stats_json = json.dumps(payload.get("stats", {}))
         now = _now()
         with self._connect() as conn:
@@ -322,7 +380,114 @@ class Store:
         path = Path(row["path"])
         if path.exists():
             path.unlink()
+        self.delete_simulation(project_id, name)
         return True
+
+    # ------------------------------------------------------------------ simulations
+
+    def _simulation_file(self, project_id, name):
+        directory = self.data_dir / "projects" / project_id / "simulations"
+        return directory / _safe_filename(name, ".json")
+
+    def save_simulation(self, project_id, name, signature, request, result):
+        path = self._simulation_file(project_id, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = _now()
+        document = {
+            "signature": signature,
+            "request": request,
+            "result": result,
+            "saved_at": now,
+        }
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(document), encoding="utf-8")
+        temporary.replace(path)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO simulations (id, project_id, name, path, signature, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(project_id, name) DO UPDATE SET path = excluded.path, "
+                "signature = excluded.signature, created_at = excluded.created_at",
+                (uuid.uuid4().hex, project_id, name, str(path), signature, now))
+        return {"project_id": project_id, "name": name, "signature": signature,
+                "saved_at": now}
+
+    def get_simulation(self, project_id, name):
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT path FROM simulations WHERE project_id = ? AND name = ?",
+                (project_id, name)).fetchone()
+        if row is None:
+            return None
+        path = Path(row["path"])
+        if not path.exists():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def delete_simulation(self, project_id, name):
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT path FROM simulations WHERE project_id = ? AND name = ?",
+                (project_id, name)).fetchone()
+            if row is not None:
+                conn.execute("DELETE FROM simulations WHERE project_id = ? AND name = ?",
+                             (project_id, name))
+        if row is None:
+            return False
+        path = Path(row["path"])
+        if path.exists():
+            path.unlink()
+        return True
+
+    # ------------------------------------------------------------------ library items
+
+    def _library_item_record(self, row):
+        return {
+            "id": row["id"],
+            "kind": row["kind"],
+            "name": row["name"],
+            "data": json.loads(row["data"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_library_items(self, kind=None):
+        with self._connect() as conn:
+            if kind is None:
+                rows = conn.execute(
+                    "SELECT * FROM library_items ORDER BY kind, created_at, id").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM library_items WHERE kind = ? ORDER BY created_at, id",
+                    (kind,)).fetchall()
+        return [self._library_item_record(row) for row in rows]
+
+    def get_library_item(self, kind, item_id):
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM library_items WHERE kind = ? AND id = ?",
+                (kind, item_id)).fetchone()
+        return self._library_item_record(row) if row else None
+
+    def save_library_item(self, kind, item_id, name, data):
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO library_items (kind, id, name, data, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(kind, id) DO UPDATE SET name = excluded.name, "
+                "data = excluded.data, updated_at = excluded.updated_at",
+                (kind, item_id, name, json.dumps(data), now, now))
+        return self.get_library_item(kind, item_id)
+
+    def delete_library_item(self, kind, item_id):
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM library_items WHERE kind = ? AND id = ?", (kind, item_id))
+            return cursor.rowcount > 0
 
     # ------------------------------------------------------------------ export files
 
@@ -330,3 +495,8 @@ class Store:
         directory = self.data_dir / "projects" / project_id / "exports"
         directory.mkdir(parents=True, exist_ok=True)
         return directory / _safe_filename(export_name, extension)
+
+    def report_file_path(self, project_id, report_id, extension):
+        directory = self.data_dir / "projects" / project_id / "reports"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / _safe_filename(report_id, extension)
