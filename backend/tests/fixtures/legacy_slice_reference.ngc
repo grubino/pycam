@@ -1,0 +1,24 @@
+G40	; disable tool radius compensation
+G49	; disable tool length compensation
+G80	; cancel modal motion
+G54	; select coordinate system 1
+G90	; disable incremental moves
+G21	; metric
+F300	; set feedrate
+T1 M6	; select tool
+S1200	; set spindle speed
+G0 X-5.170527 Y-5.033929 Z20.000000
+G1 Z6.188777
+  X-0.562872
+  Y-0.426274
+  X-5.170527
+  Y-0.426274 Z5.304666
+  X-0.562872
+  Y-5.033929
+  X-5.170527
+  Z4.420555
+  X-0.562872
+  Y-0.426274
+  X-5.170527
+G0 Z20.000000
+M2	; end program

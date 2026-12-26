@@ -43,3 +43,12 @@ See the [documentation](http://pycam.sourceforge.net/introduction/) for a short 
 * Nicholas Humfrey: documentation, recovery of old sourceforge-wiki
 * Piers Titus van der Torren: documentation
 * Reuben Rissler: gtk3 migration
+
+
+## Web rebuild
+
+This repository is being rebuilt as a modern web service: a FastAPI backend
+with the CAM engine ported from the legacy code under `backend/`, and a
+React + Tailwind + shadcn/ui frontend under `frontend/`.
+
+See [backend/README.md](backend/README.md) and [frontend/README.md](frontend/README.md).
