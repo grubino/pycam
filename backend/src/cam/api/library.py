@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from typing import Any, Literal
+
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from cam.api.common import get_project_record, get_store
 from cam.domain import MachineDef, MaterialDef, ProcessDef, ProjectDoc
@@ -42,6 +45,12 @@ class TemplateCreate(BaseModel):
     description: str = ""
     notes: list[str] | None = None
     doc: ProjectDoc
+
+
+class LibraryImportRequest(BaseModel):
+    version: int = 1
+    mode: Literal["skip", "replace", "rename"] = "skip"
+    items: list[Any]
 
 
 BUILTIN_LIBRARY = {
@@ -145,6 +154,110 @@ def create_project_template(payload: TemplateCreate, request: Request):
 @router.delete("/library/templates/{template_id}", status_code=204)
 def delete_project_template(template_id: str, request: Request):
     return _delete_custom_item(get_store(request), "template", template_id)
+
+
+@router.get("/library/export")
+def export_library(request: Request):
+    """Export custom library presets and project templates as portable JSON."""
+    return {
+        "version": 1,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "items": get_store(request).list_library_items(),
+    }
+
+
+def _validate_import_data(kind, raw_item, name):
+    data = raw_item.get("data")
+    if kind == "machine":
+        return MachineDef.model_validate(data).model_dump(mode="json")
+    if kind == "material":
+        return MaterialDef.model_validate(data).model_dump(mode="json")
+    if kind == "process":
+        return ProcessDef.model_validate(data).model_dump(mode="json")
+    if not isinstance(data, dict) or "doc" not in data:
+        raise ValueError("Template item requires a 'data.doc' document")
+    doc = ProjectDoc.model_validate(data["doc"]).model_dump(mode="json")
+    notes = [str(note) for note in (data.get("notes") or []) if str(note).strip()]
+    return {
+        "name": name,
+        "description": str(data.get("description") or "Custom project template"),
+        "notes": notes,
+        "doc": doc,
+    }
+
+
+@router.post("/library/import")
+def import_library(payload: LibraryImportRequest, request: Request):
+    """Import custom library items with skip/replace/rename conflict handling."""
+    store = get_store(request)
+    custom = {kind: {} for kind in BUILTIN_LIBRARY}
+    for item in store.list_library_items():
+        custom.setdefault(item["kind"], {})[item["id"]] = item
+    counts = {"imported": 0, "replaced": 0, "renamed": 0, "skipped": 0, "errors": []}
+
+    def names_for(kind):
+        return {item["name"].lower() for item in custom.get(kind, {}).values()}
+
+    for position, raw_item in enumerate(payload.items):
+        if not isinstance(raw_item, dict):
+            counts["errors"].append("Item {} is not an object".format(position))
+            continue
+        kind = raw_item.get("kind")
+        if kind not in BUILTIN_LIBRARY:
+            counts["errors"].append(
+                "Item {} has unknown kind: {}".format(position, kind))
+            continue
+        raw_name = str(raw_item.get("name") or "").strip()
+        if not raw_name:
+            counts["errors"].append("Item {} has no name".format(position))
+            continue
+        if len(raw_name) > 80:
+            counts["errors"].append("Item {} name is too long".format(position))
+            continue
+        try:
+            data = _validate_import_data(kind, raw_item, raw_name)
+        except (ValidationError, ValueError, TypeError) as exc:
+            counts["errors"].append(
+                "Item {} ({}) failed validation: {}".format(position, raw_name, exc))
+            continue
+        names = names_for(kind)
+        base_id = slugify_name(str(raw_item.get("id") or raw_name))
+        existing = custom.setdefault(kind, {})
+        id_conflict = base_id in BUILTIN_LIBRARY[kind] or base_id in existing
+        name_conflict = raw_name.lower() in names
+        if not id_conflict and not name_conflict:
+            store.save_library_item(kind, base_id, raw_name, data)
+            custom.setdefault(kind, {})[base_id] = {
+                "id": base_id, "kind": kind, "name": raw_name, "data": data}
+            counts["imported"] += 1
+            continue
+        if payload.mode == "skip":
+            counts["skipped"] += 1
+            continue
+        if payload.mode == "replace" and base_id in existing:
+            existing_name = existing[base_id]["name"]
+            if kind == "template":
+                data["name"] = existing_name
+            store.save_library_item(kind, base_id, existing_name, data)
+            existing[base_id]["data"] = data
+            counts["replaced"] += 1
+            continue
+        suffix = 2
+        while True:
+            candidate_id = "{}_{}".format(base_id, suffix)
+            candidate_name = "{} ({})".format(raw_name, suffix)
+            if (candidate_id not in BUILTIN_LIBRARY[kind]
+                    and candidate_id not in existing
+                    and candidate_name.lower() not in names):
+                break
+            suffix += 1
+        if kind == "template":
+            data["name"] = candidate_name
+        store.save_library_item(kind, candidate_id, candidate_name, data)
+        existing[candidate_id] = {
+            "id": candidate_id, "kind": kind, "name": candidate_name, "data": data}
+        counts["renamed"] += 1
+    return counts
 
 
 @router.post("/projects/{project_id}/advisor")

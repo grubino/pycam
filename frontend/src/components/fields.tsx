@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useId, useState } from "react"
 import type { ReactNode } from "react"
 
 import { Checkbox } from "@/components/ui/checkbox"
@@ -53,6 +53,7 @@ export function NumberField({
   nullable?: boolean
   placeholder?: string
 }) {
+  const id = useId()
   const [text, setText] = useState(value === null ? "" : String(value))
   const [lastValue, setLastValue] = useState(value)
   if (value !== lastValue) {
@@ -70,8 +71,9 @@ export function NumberField({
   }
   return (
     <Field>
-      {label ? <FieldLabel>{label}</FieldLabel> : null}
+      {label ? <FieldLabel htmlFor={id}>{label}</FieldLabel> : null}
       <Input
+        id={id}
         type="number"
         step={step}
         value={text}
@@ -92,6 +94,7 @@ export function LimitField({
   value: number | string
   onChange: (value: number | string) => void
 }) {
+  const id = useId()
   const valueString = String(value)
   const [text, setText] = useState(valueString)
   const [lastValue, setLastValue] = useState(valueString)
@@ -113,8 +116,9 @@ export function LimitField({
   }
   return (
     <Field>
-      {label ? <FieldLabel>{label}</FieldLabel> : null}
+      {label ? <FieldLabel htmlFor={id}>{label}</FieldLabel> : null}
       <Input
+        id={id}
         value={text}
         placeholder="0 or 5%"
         onChange={(event) => commit(event.target.value)}
@@ -266,10 +270,12 @@ export function TextField({
   onChange: (value: string) => void
   placeholder?: string
 }) {
+  const id = useId()
   return (
     <Field>
-      {label ? <FieldLabel>{label}</FieldLabel> : null}
+      {label ? <FieldLabel htmlFor={id}>{label}</FieldLabel> : null}
       <Input
+        id={id}
         value={value}
         placeholder={placeholder}
         onChange={(event) => onChange(event.target.value)}
@@ -307,7 +313,7 @@ export function SelectField({
         }}
         disabled={disabled}
       >
-        <SelectTrigger className="w-full">
+        <SelectTrigger className="w-full" aria-label={label}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>

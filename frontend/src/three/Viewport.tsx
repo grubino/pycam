@@ -71,33 +71,30 @@ function includeBounds(
 function ModelMesh({ geometry }: { geometry: GeometryPayload }) {
   const built = useMemo(() => {
     if (geometry.kind === "trimesh") {
-      const positions = new Float32Array(geometry.triangles.length * 9)
-      let offset = 0
-      for (const triangle of geometry.triangles) {
-        for (const point of triangle) {
-          positions[offset] = point[0]
-          positions[offset + 1] = point[1]
-          positions[offset + 2] = point[2]
-          offset += 3
-        }
-      }
       const bufferGeometry = new THREE.BufferGeometry()
-      bufferGeometry.setAttribute("position", new THREE.BufferAttribute(positions, 3))
+      bufferGeometry.setAttribute("position", new THREE.BufferAttribute(geometry.positions, 3))
       bufferGeometry.computeVertexNormals()
       return { meshGeometry: bufferGeometry, lineGeometry: null }
     }
-    const positions: number[] = []
-    for (const polygon of geometry.polygons) {
-      const points = polygon.points
-      const edgeCount = polygon.closed ? points.length : points.length - 1
-      for (let index = 0; index < edgeCount; index += 1) {
-        const start = points[index]
-        const end = points[(index + 1) % points.length]
-        positions.push(start[0], start[1], start[2], end[0], end[1], end[2])
+    const { positions: coords, offsets, closed } = geometry
+    const linePositions: number[] = []
+    for (let polygonIndex = 0; polygonIndex < closed.length; polygonIndex += 1) {
+      const startOffset = offsets[polygonIndex]
+      const endOffset = offsets[polygonIndex + 1]
+      const pointCount = endOffset - startOffset
+      if (pointCount < 2) continue
+      const edgeCount = closed[polygonIndex] ? pointCount : pointCount - 1
+      for (let edge = 0; edge < edgeCount; edge += 1) {
+        const start = startOffset + edge
+        const end = startOffset + ((edge + 1) % pointCount)
+        linePositions.push(
+          coords[start * 3], coords[start * 3 + 1], coords[start * 3 + 2],
+          coords[end * 3], coords[end * 3 + 1], coords[end * 3 + 2],
+        )
       }
     }
     const bufferGeometry = new THREE.BufferGeometry()
-    bufferGeometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3))
+    bufferGeometry.setAttribute("position", new THREE.Float32BufferAttribute(linePositions, 3))
     return { meshGeometry: null, lineGeometry: bufferGeometry }
   }, [geometry])
 
@@ -131,6 +128,7 @@ function ModelMesh({ geometry }: { geometry: GeometryPayload }) {
 }
 
 function ToolpathLayer({ moves }: { moves: ToolpathResult["moves"] }) {
+  // moves may be JSON steps (fallback) or binary typed arrays from the server.
   const segments = useMemo(() => buildToolpathSegments(moves), [moves])
   const cutGeometry = useMemo(() => {
     if (segments.cutPositions.length === 0) return null
@@ -661,7 +659,11 @@ function JobProgressCard({ job }: { job: Job }) {
   const cancellingJob = useCamStore((state) => state.cancellingJob)
   const canCancel = job.status === "queued" || job.status === "running"
   return (
-    <div className="pointer-events-auto absolute bottom-8 left-1/2 w-80 -translate-x-1/2 rounded-lg border bg-background/90 p-3 text-xs shadow-lg backdrop-blur">
+    <div
+      role="status"
+      aria-live="polite"
+      className="pointer-events-auto absolute bottom-8 left-1/2 w-80 -translate-x-1/2 rounded-lg border bg-background/90 p-3 text-xs shadow-lg backdrop-blur"
+    >
       <div className="flex items-center justify-between gap-2">
         <span className="font-medium">{jobKindLabel(job.kind)}</span>
         <div className="flex items-center gap-2">

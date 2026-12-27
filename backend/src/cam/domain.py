@@ -1,6 +1,6 @@
 """Pydantic domain schema for CAM projects.
 
-Designed as a clean replacement for legacy ``pycam/workspace/data_models.py``
+Designed as a clean replacement for the original PyCAM workspace data models
 (and compatible with its YAML flow format for imports).  A Project document
 holds all named collections: models, tools, processes, bounds, tasks,
 toolpaths, export_settings and exports.

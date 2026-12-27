@@ -305,9 +305,26 @@ export interface GeometryBounds {
   max: (number | null)[]
 }
 
-export type GeometryPayload =
+export type GeometryJson =
   | { kind: "trimesh"; bounds: GeometryBounds; triangles: number[][][] }
   | { kind: "polygon"; bounds: GeometryBounds; polygons: { points: number[][]; closed: boolean }[] }
+
+export type GeometryPayload =
+  | { kind: "trimesh"; bounds: GeometryBounds; positions: Float32Array }
+  | {
+      kind: "polygon"
+      bounds: GeometryBounds
+      positions: Float32Array
+      offsets: Uint32Array
+      closed: Uint8Array
+    }
+
+export interface BinaryMoveSet {
+  actions: Uint8Array
+  positions: Float32Array
+}
+
+export type ToolpathMoves = ToolpathStep[] | BinaryMoveSet
 
 export interface AssetMeta {
   kind: "trimesh" | "polygon" | "gcode"
@@ -394,7 +411,7 @@ export interface ToolpathStep {
 }
 
 export interface ToolpathResult {
-  moves: ToolpathStep[]
+  moves: ToolpathMoves
   stats: ToolpathStats
 }
 
@@ -524,7 +541,7 @@ export interface SimulationResult {
   material: string | null
   bounds: { min: number[]; max: number[] }
   grid: SimulationGrid
-  heights: number[]
+  heights: number[] | Float32Array
   stats: SimulationStats
   verification: SimulationVerification
 }
@@ -627,7 +644,7 @@ export interface GCodeSummary {
 export interface GCodeBackplot {
   asset_id: string
   filename: string
-  moves: ToolpathStep[]
+  moves: ToolpathMoves
   stats: ToolpathStats
   summary: GCodeSummary
   timeline: TimelineResult

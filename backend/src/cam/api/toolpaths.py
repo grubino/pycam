@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
 
-from cam.api.common import get_job_manager, get_project_record, get_store
+from cam.api.common import (get_job_manager, get_project_record, get_store,
+                            negotiated_binary_response)
+from cam.binary_transport import encode_toolpath_result
 from cam.domain import ProjectDoc
 
 router = APIRouter(prefix="/api/projects/{project_id}", tags=["toolpaths"])
@@ -52,7 +54,7 @@ def get_toolpath_result(project_id: str, toolpath_name: str, request: Request):
     if payload is None:
         raise HTTPException(status_code=404,
                             detail="No generated toolpath named '{}'".format(toolpath_name))
-    return payload
+    return negotiated_binary_response(payload, encode_toolpath_result, request)
 
 
 @router.delete("/toolpaths/{toolpath_name}/result", status_code=204)

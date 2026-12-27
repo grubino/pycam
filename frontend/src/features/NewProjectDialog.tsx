@@ -1,5 +1,6 @@
-import { useState } from "react"
-import { Check, FolderPlus, Loader2, Trash2 } from "lucide-react"
+import { useRef, useState } from "react"
+import type { ChangeEvent } from "react"
+import { Check, Download, FolderPlus, Loader2, Trash2, Upload } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -50,10 +51,14 @@ export function NewProjectDialog({
   const library = useCamStore((state) => state.library)
   const createProject = useCamStore((state) => state.createProject)
   const deleteLibraryPreset = useCamStore((state) => state.deleteLibraryPreset)
+  const exportLibrary = useCamStore((state) => state.exportLibrary)
+  const importLibrary = useCamStore((state) => state.importLibrary)
   const [name, setName] = useState("")
   const [selected, setSelected] = useState("")
   const [creating, setCreating] = useState(false)
   const [deletingTemplate, setDeletingTemplate] = useState<string | null>(null)
+  const [libraryBusy, setLibraryBusy] = useState<"export" | "import" | null>(null)
+  const libraryInputRef = useRef<HTMLInputElement | null>(null)
 
   const templates = Object.entries(library?.templates ?? {})
   const customTemplates = new Set(library?.custom?.templates ?? [])
@@ -93,6 +98,22 @@ export function NewProjectDialog({
     }
   }
 
+  const handleExportLibrary = async () => {
+    if (libraryBusy) return
+    setLibraryBusy("export")
+    await exportLibrary()
+    setLibraryBusy(null)
+  }
+
+  const handleLibraryFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ""
+    if (!file || libraryBusy) return
+    setLibraryBusy("import")
+    await importLibrary(file, "skip")
+    setLibraryBusy(null)
+  }
+
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-lg">
@@ -103,6 +124,43 @@ export function NewProjectDialog({
             Templates configure the machine, material, tools, processes and export.
           </DialogDescription>
         </DialogHeader>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void handleExportLibrary()}
+            disabled={libraryBusy !== null || creating}
+            title="Download custom presets and templates as JSON"
+          >
+            {libraryBusy === "export" ? (
+              <Loader2 className="animate-spin" data-icon="inline-start" />
+            ) : (
+              <Download data-icon="inline-start" />
+            )}
+            Export library
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => libraryInputRef.current?.click()}
+            disabled={libraryBusy !== null || creating}
+            title="Import custom presets and templates from a JSON file"
+          >
+            {libraryBusy === "import" ? (
+              <Loader2 className="animate-spin" data-icon="inline-start" />
+            ) : (
+              <Upload data-icon="inline-start" />
+            )}
+            Import library
+          </Button>
+          <input
+            ref={libraryInputRef}
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            onChange={(event) => void handleLibraryFile(event)}
+          />
+        </div>
         <div className="flex flex-col gap-1.5">
           <Label htmlFor="new-project-name">Project name</Label>
           <Input

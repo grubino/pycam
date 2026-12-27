@@ -161,7 +161,7 @@ def import_model(filename, use_kdtree=True, callback=None, **kwargs):
             else:
                 # the three points are in a line - or two points are identical
                 # usually this is caused by points, that are too close together
-                # check the tolerance value in pycam/Geometry/PointKdtree.py
+                # check the point kd-tree tolerance settings
                 invalid_triangle_count += 1
                 if invalid_triangle_count <= MAX_INVALID_TRIANGLE_WARNINGS:
                     log.warn("Skipping invalid triangle: %s / %s / %s (maybe the resolution "
@@ -259,8 +259,8 @@ def import_model(filename, use_kdtree=True, callback=None, **kwargs):
                 else:
                     # The three points are in a line - or two points are
                     # identical. Usually this is caused by points, that are too
-                    # close together. Check the tolerance value in
-                    # pycam/Geometry/PointKdtree.py.
+                    # close together. Check the point kd-tree tolerance
+                    # settings.
                     invalid_triangle_count += 1
                     if invalid_triangle_count <= MAX_INVALID_TRIANGLE_WARNINGS:
                         log.warn("Skipping invalid triangle: %s / %s / %s (maybe the resolution "

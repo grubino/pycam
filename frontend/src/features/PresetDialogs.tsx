@@ -88,13 +88,14 @@ export function SaveTemplateDialog({
   defaultName: string
   saving: boolean
   onCancel: () => void
-  onSave: (name: string, description: string) => void
+  onSave: (name: string, description: string, includeModels: boolean) => void
 }) {
   const [name, setName] = useState(defaultName)
   const [description, setDescription] = useState("")
+  const [includeModels, setIncludeModels] = useState(false)
 
   const submit = () => {
-    if (!saving && name.trim()) onSave(name.trim(), description.trim())
+    if (!saving && name.trim()) onSave(name.trim(), description.trim(), includeModels)
   }
 
   return (
@@ -136,6 +137,22 @@ export function SaveTemplateDialog({
               }}
             />
           </div>
+          <label className="flex items-start gap-2 rounded-md border p-2 text-xs">
+            <input
+              type="checkbox"
+              checked={includeModels}
+              onChange={(event) => setIncludeModels(event.target.checked)}
+              disabled={saving}
+              className="mt-0.5"
+            />
+            <span>
+              <span className="font-medium">Include models</span>
+              <span className="block text-muted-foreground">
+                Off by default: model references are stripped so templates stay portable across
+                projects and asset deletion.
+              </span>
+            </span>
+          </label>
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={onCancel} disabled={saving}>

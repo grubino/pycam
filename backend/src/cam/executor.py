@@ -1,8 +1,8 @@
 """Execution services: resolve project collections, generate toolpaths, run exports.
 
 This module bridges the Pydantic project schema (``cam.domain``) with the pure
-computational engine (``cam.engine``).  It mirrors the semantics of legacy
-``pycam/workspace/data_models.py``.
+computational engine (``cam.engine``).  It mirrors the semantics of the
+original PyCAM workspace data models.
 """
 
 from __future__ import annotations
@@ -190,6 +190,18 @@ def _resolve_support_bridges(ctx, source, progress):
         raise InvalidDataError("Unknown support bridges layout: {}".format(source.layout))
 
 
+def _check_file_access(location):
+    roots_env = os.environ.get("CAM_FILE_ACCESS_ROOTS", "")
+    roots = [part.strip() for part in roots_env.split(os.pathsep) if part.strip()]
+    if not roots:
+        return
+    resolved = Path(location).expanduser().resolve()
+    allowed = [Path(root).expanduser().resolve() for root in roots]
+    if not any(resolved == root or root in resolved.parents for root in allowed):
+        raise InvalidDataError(
+            "Model file is outside the configured CAM_FILE_ACCESS_ROOTS: {}".format(location))
+
+
 def _resolve_source_model(ctx, source, progress):
     if source.type == "asset":
         location = ctx.asset_resolver(source.asset_id)
@@ -198,6 +210,7 @@ def _resolve_source_model(ctx, source, progress):
         location = source.location
         if source.type == "file":
             location = _resolve_file_location(location)
+            _check_file_access(location)
         return _import_model_from_location(location)
     elif source.type == "copy":
         return resolve_model(ctx, source.original, progress).copy()

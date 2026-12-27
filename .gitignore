@@ -2,20 +2,14 @@
 *.o
 *.so
 *.py[cod]
-
-test.ngc
-
-man/pycam.1
-man/pycam.1.html
-docs/release-notes.md
-
-dist
-build
-eggs
 *.egg-info
+
+dist/
+build/
+eggs/
 .svn
 .coverage
-.idea
+.idea/
 .ropeproject/
 
 .DS_Store*
@@ -26,20 +20,9 @@ Thumbs.db
 *~
 .*.sw?
 
-man/pycam.1
-
-# Generated mkdocs files go into the site directory
 site/
 
-# debian packaging
-debian/debhelper-build-stamp
-debian/files
-debian/pycam/
-debian/pycam.debhelper.log
-debian/pycam.*.debhelper
-debian/pycam.substvars
-
-# web rebuild (backend + frontend)
+# web backend + frontend
 __pycache__/
 backend/.venv/
 backend/.pytest_cache/
@@ -49,3 +32,6 @@ frontend/dist/
 frontend/.vite/
 *.tsbuildinfo
 data/
+.e2e-data/
+frontend/test-results/
+frontend/playwright-report/

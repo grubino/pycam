@@ -32,4 +32,6 @@ def get_model_geometry(project_id: str, model_name: str, request: Request):
         except InvalidDataError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-    return geometry_response(key, load_model, request.headers.get("accept-encoding", ""))
+    return geometry_response(
+        key, load_model, request.headers.get("accept-encoding", ""),
+        request.headers.get("accept", ""), request.headers.get("if-none-match", ""))

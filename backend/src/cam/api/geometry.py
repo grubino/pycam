@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import threading
 from collections import OrderedDict
 
 from fastapi import Response
+
+from cam.binary_transport import (BINARY_MEDIA_TYPE, encode_model_geometry,
+                                  wants_binary)
 
 MAX_CACHE_BYTES = int(
     float(os.environ.get("CAM_GEOMETRY_CACHE_MB", "64")) * 1024 * 1024)
@@ -101,6 +105,24 @@ def geometry_bytes(model):
                       separators=(",", ":")).encode("utf-8")
 
 
+def _cached_bytes(cache_key, builder):
+    with _CACHE_LOCK:
+        cached = _CACHE.get(cache_key)
+        if cached is not None:
+            _CACHE.move_to_end(cache_key)
+            return cached
+    lock = _key_lock(cache_key)
+    with lock:
+        with _CACHE_LOCK:
+            cached = _CACHE.get(cache_key)
+            if cached is not None:
+                _CACHE.move_to_end(cache_key)
+                return cached
+        content = builder()
+        _store_cache_entry(cache_key, content)
+        return content
+
+
 def cached_geometry_bytes(key, builder):
     """Return cached geometry JSON bytes, building them on a cache miss.
 
@@ -108,21 +130,13 @@ def cached_geometry_bytes(key, builder):
     transformed model documents never return stale geometry.  A per-key lock
     avoids duplicate expensive builds for concurrent identical requests.
     """
-    with _CACHE_LOCK:
-        cached = _CACHE.get(key)
-        if cached is not None:
-            _CACHE.move_to_end(key)
-            return cached
-    lock = _key_lock(key)
-    with lock:
-        with _CACHE_LOCK:
-            cached = _CACHE.get(key)
-            if cached is not None:
-                _CACHE.move_to_end(key)
-                return cached
-        content = geometry_bytes(builder())
-        _store_cache_entry(key, content)
-        return content
+    return _cached_bytes(key, lambda: geometry_bytes(builder()))
+
+
+def cached_geometry_binary_bytes(key, builder):
+    """Return cached binary geometry bytes for a response key."""
+    cache_key = ("binary",) + tuple(key) if isinstance(key, tuple) else ("binary", key)
+    return _cached_bytes(cache_key, lambda: encode_model_geometry(builder()))
 
 
 def _store_cache_entry(key, content):
@@ -160,17 +174,36 @@ def cached_geometry_gzip_bytes(key, raw_bytes):
         return compressed
 
 
-def geometry_response(key, builder, accept_encoding=""):
-    """Build a JSON response, optionally gzip-compressed from cache."""
-    content = cached_geometry_bytes(key, builder)
-    headers = {"Vary": "Accept-Encoding"}
+def _etag(key, binary):
+    raw = repr((key, binary)).encode("utf-8")
+    return '"{}"'.format(hashlib.sha1(raw).hexdigest()[:24])
+
+
+def geometry_response(key, builder, accept_encoding="", accept="", if_none_match=""):
+    """Build a JSON or binary geometry response, optionally gzip-compressed."""
+    binary = wants_binary(accept)
+    if binary:
+        content = cached_geometry_binary_bytes(key, builder)
+        media_type = BINARY_MEDIA_TYPE
+    else:
+        content = cached_geometry_bytes(key, builder)
+        media_type = "application/json"
+    headers = {
+        "Vary": "Accept, Accept-Encoding",
+        "ETag": _etag(key, binary),
+        "Cache-Control": "no-cache",
+    }
+    if if_none_match:
+        tags = {tag.strip() for tag in if_none_match.split(",")}
+        if headers["ETag"] in tags or "*" in tags:
+            return Response(status_code=304, headers=headers)
     if (GZIP_ENABLED and len(content) >= GZIP_MIN_BYTES
             and accepts_gzip(accept_encoding)):
-        compressed = cached_geometry_gzip_bytes(key, content)
+        gzip_key = (("binary",) + tuple(key) if binary else key)
+        compressed = cached_geometry_gzip_bytes(gzip_key, content)
         headers["Content-Encoding"] = "gzip"
-        return Response(content=compressed, media_type="application/json",
-                        headers=headers)
-    return Response(content=content, media_type="application/json", headers=headers)
+        return Response(content=compressed, media_type=media_type, headers=headers)
+    return Response(content=content, media_type=media_type, headers=headers)
 
 
 def clear_geometry_cache():

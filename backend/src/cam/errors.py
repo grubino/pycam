@@ -1,4 +1,4 @@
-"""Exception hierarchy (ported from legacy ``pycam/errors.py``)."""
+"""Exception hierarchy (ported from the original PyCAM errors module)."""
 
 
 class PycamBaseException(Exception):

@@ -6,7 +6,9 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from cam.api.common import get_job_manager, get_project_record, get_store, make_asset_resolver
+from cam.api.common import (get_job_manager, get_project_record, get_store,
+                            make_asset_resolver, negotiated_binary_response)
+from cam.binary_transport import encode_simulation_result
 from cam.domain import ProjectDoc
 from cam.errors import InvalidDataError
 from cam.executor import ExecutionContext, ProgressReporter
@@ -80,4 +82,4 @@ def get_toolpath_simulation(project_id: str, toolpath_name: str, request: Reques
         store, record, doc, toolpath_name, stored)
     if result is None:
         return Response(status_code=204)
-    return result
+    return negotiated_binary_response(result, encode_simulation_result, request)

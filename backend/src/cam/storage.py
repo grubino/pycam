@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -45,6 +46,27 @@ class Store:
 
     def _init_schema(self):
         with self._connect() as conn:
+            existing_tables = {
+                row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                "version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+            applied = {
+                row[0] for row in conn.execute(
+                    "SELECT version FROM schema_migrations").fetchall()
+            }
+            if 1 not in applied and existing_tables - {"schema_migrations"}:
+                backup_path = self.db_path.with_name(
+                    "{}.pre-migration-{}.bak".format(
+                        self.db_path.name,
+                        datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")))
+                destination = sqlite3.connect(str(backup_path))
+                try:
+                    conn.backup(destination)
+                finally:
+                    destination.close()
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS projects (
@@ -110,6 +132,36 @@ class Store:
                 );
                 """
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) "
+                "VALUES (1, ?)", (_now(),))
+
+    def schema_version(self):
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(version) AS version FROM schema_migrations").fetchone()
+        return int(row["version"]) if row and row["version"] is not None else 0
+
+    def backup_to(self, destination):
+        """Create a consistent SQLite + data-directory backup copy."""
+        destination = Path(destination)
+        destination.mkdir(parents=True, exist_ok=True)
+        source = sqlite3.connect(str(self.db_path))
+        target = sqlite3.connect(str(destination / self.db_path.name))
+        try:
+            source.backup(target)
+        finally:
+            source.close()
+            target.close()
+        for subdir in ("assets", "projects"):
+            source_dir = self.data_dir / subdir
+            if source_dir.is_dir():
+                shutil.copytree(source_dir, destination / subdir, dirs_exist_ok=True)
+        (destination / "manifest.json").write_text(
+            json.dumps({"created_at": _now(), "schema_version": self.schema_version()},
+                       indent=2),
+            encoding="utf-8")
+        return destination
 
     # ------------------------------------------------------------------ projects
 
@@ -315,14 +367,52 @@ class Store:
                 (error_message, _now()))
             return cursor.rowcount
 
+    def _remove_job_files(self, rows):
+        for row in rows:
+            if row["kind"] != "verification_report" or not row["result"]:
+                continue
+            try:
+                result = json.loads(row["result"])
+                output_format = result.get("format")
+                if output_format not in ("html", "json"):
+                    continue
+                report_key = result.get("report_id", row["id"])
+                path = (self.data_dir / "projects" / row["project_id"] / "reports" /
+                        _safe_filename(str(report_key), "." + output_format))
+                if path.exists():
+                    path.unlink()
+            except (ValueError, OSError, TypeError):
+                continue
+
     def prune_jobs(self, keep=200):
-        """Keep the newest ``keep`` jobs, deleting older terminal records."""
+        """Keep the newest ``keep`` jobs, deleting older terminal records/files."""
         with self._connect() as conn:
-            cursor = conn.execute(
-                "DELETE FROM jobs WHERE status IN ('completed', 'failed', 'cancelled') "
+            rows = conn.execute(
+                "SELECT id, project_id, kind, result FROM jobs "
+                "WHERE status IN ('completed', 'failed', 'cancelled') "
                 "AND id NOT IN (SELECT id FROM jobs ORDER BY created_at DESC, rowid DESC "
-                "LIMIT ?)", (int(keep),))
-            return cursor.rowcount
+                "LIMIT ?)", (int(keep),)).fetchall()
+            for row in rows:
+                conn.execute("DELETE FROM jobs WHERE id = ?", (row["id"],))
+        self._remove_job_files(rows)
+        return len(rows)
+
+    def delete_terminal_jobs(self, project_id=None):
+        """Delete terminal job history (optionally scoped to a project)."""
+        with self._connect() as conn:
+            if project_id is None:
+                rows = conn.execute(
+                    "SELECT id, project_id, kind, result FROM jobs "
+                    "WHERE status IN ('completed', 'failed', 'cancelled')").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, project_id, kind, result FROM jobs "
+                    "WHERE status IN ('completed', 'failed', 'cancelled') "
+                    "AND project_id = ?", (project_id,)).fetchall()
+            for row in rows:
+                conn.execute("DELETE FROM jobs WHERE id = ?", (row["id"],))
+        self._remove_job_files(rows)
+        return len(rows)
 
     # ------------------------------------------------------------------ toolpaths
 

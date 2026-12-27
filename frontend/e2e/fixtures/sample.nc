@@ -1,0 +1,12 @@
+(sample backplot fixture)
+G21 G90
+T1 M6
+S12000 M3
+G0 X0 Y0 Z5
+G1 Z-1 F100
+G1 X10 Y0 F400
+G2 X15 Y5 I0 J5
+G1 X15 Y10
+G0 Z5
+M5
+M2

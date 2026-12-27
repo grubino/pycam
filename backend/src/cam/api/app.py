@@ -1,18 +1,21 @@
 """FastAPI application factory for the PyCAM web service."""
 
-import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from cam import __version__
-from cam.api import (assets, exports, jobs, library, models, projects, reports, simulations,
-                     timeline, toolpaths)
+from cam.api import (assets, auth, exports, jobs, library, models, projects, reports,
+                     simulations, timeline, toolpaths)
+from cam.api.middleware import install_middleware
+from cam.config import load_settings
 from cam.engine.cutters import CylindricalCutter, SphericalCutter, ToroidalCutter
 from cam.engine.importers import SUPPORTED_EXTENSIONS
 from cam.jobs import JobManager
+from cam.locking import acquire_data_dir_lock, release_data_dir_lock
 from cam.storage import Store
 
 
@@ -24,34 +27,23 @@ CUTTER_SHAPES = {
 }
 
 
-def _default_data_dir() -> Path:
-    """Data directory for the database, assets, generated toolpaths and exports."""
-    configured = os.environ.get("CAM_DATA_DIR")
-    if configured:
-        return Path(configured)
-    # default when running from a repo checkout: <repo>/data
-    return Path(__file__).resolve().parents[4] / "data"
-
-
-def _get_static_dir() -> Path:
-    """Directory containing the built frontend (override via CAM_STATIC_DIR)."""
-    configured = os.environ.get("CAM_STATIC_DIR")
-    if configured:
-        return Path(configured)
-    # default when running from a repo checkout: <repo>/frontend/dist
-    return Path(__file__).resolve().parents[4] / "frontend" / "dist"
-
-
 def create_app(store: Store | None = None, data_dir: str | Path | None = None) -> FastAPI:
+    settings = load_settings(data_dir=data_dir)
     if store is None:
-        base_dir = Path(data_dir) if data_dir is not None else _default_data_dir()
-        base_dir.mkdir(parents=True, exist_ok=True)
-        store = Store(base_dir / "cam.db", base_dir)
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        data_lock = acquire_data_dir_lock(settings.data_dir)
+        store = Store(settings.data_dir / "cam.db", settings.data_dir)
+    else:
+        settings = load_settings(data_dir=store.data_dir)
+        data_lock = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        yield
-        app.state.jobs.shutdown()
+        try:
+            yield
+        finally:
+            app.state.jobs.shutdown()
+            release_data_dir_lock(app.state.data_lock)
 
     app = FastAPI(
         title="PyCAM Web",
@@ -61,14 +53,39 @@ def create_app(store: Store | None = None, data_dir: str | Path | None = None) -
         openapi_url="/api/openapi.json",
         lifespan=lifespan,
     )
+    app.state.settings = settings
     app.state.store = store
+    app.state.data_lock = data_lock
+    install_middleware(app, settings)
     store.reconcile_orphaned_jobs()
-    store.prune_jobs()
+    store.prune_jobs(settings.job_retention)
     app.state.jobs = JobManager(store)
 
     @app.get("/api/health")
     def health() -> dict:
         return {"status": "ok", "version": __version__}
+
+    @app.get("/api/ready")
+    def ready():
+        checks = {"database": False, "data_dir": False}
+        try:
+            with store._connect() as conn:
+                conn.execute("SELECT 1").fetchone()
+            checks["database"] = True
+        except Exception:  # noqa: BLE001 - readiness probe reports failure
+            pass
+        try:
+            settings.data_dir.mkdir(parents=True, exist_ok=True)
+            probe = settings.data_dir / ".ready-probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            checks["data_dir"] = True
+        except Exception:  # noqa: BLE001
+            pass
+        ready_status = all(checks.values())
+        return JSONResponse(
+            status_code=200 if ready_status else 503,
+            content={"status": "ready" if ready_status else "degraded", "checks": checks})
 
     @app.get("/api/engine/info")
     def engine_info() -> dict:
@@ -81,6 +98,7 @@ def create_app(store: Store | None = None, data_dir: str | Path | None = None) -
             "exporters": ["gcode:linuxcnc", "model:stl"],
         }
 
+    app.include_router(auth.router)
     app.include_router(assets.router)
     app.include_router(projects.router)
     app.include_router(models.router)
@@ -93,7 +111,7 @@ def create_app(store: Store | None = None, data_dir: str | Path | None = None) -
     app.include_router(jobs.router)
 
     # serve the built frontend (single-image deployment or local production preview)
-    static_dir = _get_static_dir()
+    static_dir = settings.static_dir
     if static_dir.is_dir():
         app.mount("/", StaticFiles(directory=static_dir, html=True), name="frontend")
 

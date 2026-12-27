@@ -81,8 +81,6 @@ class BaseModel(IDGenerator, TransformableContainer):
         self.maxx = None
         self.maxy = None
         self.maxz = None
-        # derived classes should override this
-        self._export_function = None
 
     def __add__(self, other_model):
         """ combine two models """
@@ -118,16 +116,6 @@ class BaseModel(IDGenerator, TransformableContainer):
                     except TypeError:
                         result += 1
         return result
-
-    def is_export_supported(self):
-        return self._export_function is not None
-
-    def export(self, **kwargs):
-        if self.is_export_supported():
-            return self._export_function(self, **kwargs)
-        else:
-            raise NotImplementedError(("This type of model (%s) does not support the 'export' "
-                                       "function.") % str(type(self)))
 
     def _update_limits(self, item):
         # Ignore items without limit attributes (e.g. the normal of a
@@ -222,11 +210,9 @@ class BaseModel(IDGenerator, TransformableContainer):
 class Model(BaseModel):
 
     def __init__(self, use_kdtree=True):
-        import cam.engine.exporters.STLExporter
         super().__init__()
         self._triangles = []
         self._item_groups.append(self._triangles)
-        self._export_function = cam.engine.exporters.STLExporter.STLExporter
         # marker for state of kdtree and uuid
         self._dirty = True
         # enable/disable kdtree
@@ -313,7 +299,6 @@ class Model(BaseModel):
 class ContourModel(BaseModel):
 
     def __init__(self, plane=None):
-        import cam.engine.exporters.SVGExporter
         super().__init__()
         self.name = "contourmodel%d" % self.id
         if plane is None:
@@ -325,7 +310,6 @@ class ContourModel(BaseModel):
         # there is always just one plane
         self._plane_groups = [self._plane]
         self._item_groups.append(self._plane_groups)
-        self._export_function = cam.engine.exporters.SVGExporter.SVGExporterContourModel
 
     def __len__(self):
         """ Return the number of available items in the model.

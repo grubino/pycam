@@ -1,13 +1,36 @@
 """Shared helpers for API routers."""
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 
+from cam.binary_transport import BINARY_MEDIA_TYPE, wants_binary
 from cam.errors import InvalidDataError
 from cam.storage import Store
 
 
+def negotiated_binary_response(payload, encoder, request: Request):
+    """Return binary bytes when the client accepts the PyCAM media type."""
+    if wants_binary(request.headers.get("accept", "")):
+        return Response(content=encoder(payload), media_type=BINARY_MEDIA_TYPE,
+                        headers={"Vary": "Accept"})
+    return payload
+
+
 def get_store(request: Request) -> Store:
     return request.app.state.store
+
+
+def get_settings(request: Request):
+    return request.app.state.settings
+
+
+async def read_upload_limited(file, max_bytes):
+    data = await file.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail="Uploaded file exceeds the configured upload limit ({} MB)".format(
+                round(max_bytes / (1024 * 1024), 2)))
+    return data
 
 
 def get_job_manager(request: Request):

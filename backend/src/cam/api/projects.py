@@ -8,7 +8,8 @@ import yaml
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, ValidationError
 
-from cam.api.common import get_project_record, get_store
+from cam.api.common import (get_project_record, get_settings, get_store,
+                            read_upload_limited)
 from cam.domain import ProjectDoc
 from cam.library import get_project_template
 
@@ -55,7 +56,7 @@ def create_project(payload: ProjectCreate, request: Request):
 async def import_yaml_flow(request: Request, file: UploadFile = File(...),
                            name: str | None = None):
     store = get_store(request)
-    content = await file.read()
+    content = await read_upload_limited(file, get_settings(request).max_upload_bytes)
     try:
         parsed = yaml.safe_load(content)
     except yaml.YAMLError as exc:

@@ -5,17 +5,27 @@ import {
   apiDelete,
   apiDownloadGet,
   apiGet,
+  apiGetNegotiated,
   apiPost,
   apiPut,
   apiUpload,
   errorMessage,
 } from "@/api/client"
+import {
+  BINARY_MEDIA_TYPE,
+  decodeBackplotBinary,
+  decodeGeometryBinary,
+  decodeSimulationBinary,
+  decodeToolpathBinary,
+  normalizeGeometry,
+} from "@/api/binary"
 import type {
   AnyCollectionItem,
   Asset,
   CollectionKey,
   EngineInfo,
   GCodeBackplot,
+  GeometryJson,
   GeometryPayload,
   Job,
   JobStatus,
@@ -86,6 +96,9 @@ export interface CamState {
   activeJob: Job | null
   jobBusy: boolean
   cancellingJob: boolean
+  jobsHistory: Job[]
+  jobsHistoryLoading: boolean
+  shortcutsOpen: boolean
 
   exportResults: Record<string, ExportResultInfo>
   fitRequest: number
@@ -114,11 +127,23 @@ export interface CamState {
   undo: () => void
   redo: () => void
   refreshLibrary: () => Promise<void>
+  exportLibrary: () => Promise<boolean>
+  importLibrary: (file: File, mode?: "skip" | "replace" | "rename") => Promise<boolean>
   createMachinePreset: (name: string, preset: MachineDef) => Promise<boolean>
   createMaterialPreset: (name: string, preset: MaterialDef) => Promise<boolean>
   createProcessPreset: (name: string, preset: ProcessDef) => Promise<boolean>
-  createProjectTemplate: (name: string, description?: string) => Promise<boolean>
+  createProjectTemplate: (
+    name: string,
+    description?: string,
+    options?: { includeModels?: boolean },
+  ) => Promise<boolean>
   deleteLibraryPreset: (kind: LibraryKind, id: string) => Promise<boolean>
+  loadJobHistory: (projectId?: string) => Promise<void>
+  clearJobHistory: () => Promise<void>
+  cancelJobById: (jobId: string) => Promise<void>
+  downloadJobReport: (job: Job) => Promise<void>
+  downloadJobExport: (job: Job) => Promise<void>
+  setShortcutsOpen: (open: boolean) => void
   select: (collection: CollectionKey, name: string) => void
   clearSelection: () => void
   updateItem: (collection: CollectionKey, name: string, item: AnyCollectionItem) => void
@@ -444,6 +469,9 @@ export const useCamStore = create<CamState>((set, get) => ({
   activeJob: null,
   jobBusy: false,
   cancellingJob: false,
+  jobsHistory: [],
+  jobsHistoryLoading: false,
+  shortcutsOpen: false,
 
   exportResults: {},
   fitRequest: 0,
@@ -486,6 +514,7 @@ export const useCamStore = create<CamState>((set, get) => ({
         dirty: false,
         selection: null,
         ...emptyHistoryState(),
+        jobsHistory: [],
         geometries: {},
         toolpathResults: {},
         visibleToolpath: null,
@@ -621,6 +650,7 @@ export const useCamStore = create<CamState>((set, get) => ({
             activeJob: null,
             jobBusy: false,
             cancellingJob: false,
+            jobsHistory: [],
             ...emptyTimelineState(),
           })
         }
@@ -794,6 +824,52 @@ export const useCamStore = create<CamState>((set, get) => ({
     }
   },
 
+  exportLibrary: async () => {
+    try {
+      const payload = await apiGet<Record<string, unknown>>("/library/export")
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: "application/json",
+      })
+      triggerDownload(blob, "pycam-library.json")
+      toast.success("Custom library exported")
+      return true
+    } catch (error) {
+      toast.error(errorMessage(error))
+      return false
+    }
+  },
+
+  importLibrary: async (file, mode = "skip") => {
+    try {
+      const text = await file.text()
+      const parsed = JSON.parse(text) as { version?: number; items?: unknown }
+      if (!parsed || !Array.isArray(parsed.items)) {
+        throw new Error("Library file must contain an 'items' list")
+      }
+      const counts = await apiPost<{
+        imported: number
+        replaced: number
+        renamed: number
+        skipped: number
+        errors: string[]
+      }>("/library/import", {
+        version: parsed.version ?? 1,
+        mode,
+        items: parsed.items,
+      })
+      await get().refreshLibrary()
+      toast.success(
+        `Library imported: ${counts.imported} added, ${counts.replaced} replaced, ` +
+          `${counts.renamed} renamed, ${counts.skipped} skipped` +
+          (counts.errors.length > 0 ? `, ${counts.errors.length} errors` : ""),
+      )
+      return true
+    } catch (error) {
+      toast.error(errorMessage(error))
+      return false
+    }
+  },
+
   createMachinePreset: async (name, preset) => {
     try {
       await apiPost("/library/machines", { name, data: preset })
@@ -830,13 +906,33 @@ export const useCamStore = create<CamState>((set, get) => ({
     }
   },
 
-  createProjectTemplate: async (name, description = "") => {
-    const doc = get().doc
+  createProjectTemplate: async (name, description = "", options) => {
+    const includeModels = options?.includeModels ?? false
+    let doc = get().doc
+    if (!includeModels) {
+      const cleaned = cloneValue(doc)
+      cleaned.models = {}
+      for (const task of Object.values(cleaned.tasks)) {
+        task.collision_models = []
+      }
+      for (const bounds of Object.values(cleaned.bounds)) {
+        bounds.reference_models = []
+      }
+      for (const stock of Object.values(cleaned.stock)) {
+        stock.reference_models = []
+      }
+      for (const process of Object.values(cleaned.processes)) {
+        process.trace_models = []
+      }
+      doc = cleaned
+    }
     try {
       await apiPost("/library/templates", {
         name,
         description,
-        notes: [],
+        notes: includeModels
+          ? []
+          : ["Models are not included in this template; import a model after creating the project."],
         doc,
       })
       await get().refreshLibrary()
@@ -859,6 +955,80 @@ export const useCamStore = create<CamState>((set, get) => ({
       return false
     }
   },
+
+  loadJobHistory: async (projectId) => {
+    const id = projectId ?? get().projectId
+    if (!id) return
+    set({ jobsHistoryLoading: true })
+    try {
+      const jobs = await apiGet<Job[]>(
+        `/jobs?project_id=${encodeURIComponent(id)}&limit=100`,
+      )
+      set((state) => (state.projectId === id ? { jobsHistory: jobs } : {}))
+    } catch (error) {
+      toast.error(errorMessage(error))
+    } finally {
+      set({ jobsHistoryLoading: false })
+    }
+  },
+
+  clearJobHistory: async () => {
+    const projectId = get().projectId
+    if (!projectId) return
+    try {
+      await apiPost<{ removed: number }>(
+        `/jobs/clear?project_id=${encodeURIComponent(projectId)}`,
+      )
+      await get().loadJobHistory(projectId)
+      toast.success("Job history cleared")
+    } catch (error) {
+      toast.error(errorMessage(error))
+    }
+  },
+
+  cancelJobById: async (jobId) => {
+    const state = get()
+    if (state.activeJob?.id === jobId) {
+      await state.cancelActiveJob()
+      await state.loadJobHistory()
+      return
+    }
+    try {
+      await apiDelete(`/jobs/${encodeURIComponent(jobId)}`)
+      await get().loadJobHistory()
+      toast.success("Job cancelled")
+    } catch (error) {
+      toast.error(errorMessage(error))
+    }
+  },
+
+  downloadJobReport: async (job) => {
+    if (!job.project_id) return
+    try {
+      const filename = await downloadReportJob(job.project_id, job)
+      toast.success(`Verification report downloaded (${filename})`)
+    } catch (error) {
+      toast.error(errorMessage(error))
+    }
+  },
+
+  downloadJobExport: async (job) => {
+    const projectId = job.project_id
+    const exportName = job.result?.export
+    if (!projectId || !exportName) return
+    try {
+      const { blob, filename } = await apiDownloadGet(
+        `/projects/${projectId}/exports/${encodeURIComponent(exportName)}/download`,
+      )
+      const actualName = filename ?? job.result?.filename ?? exportName
+      triggerDownload(blob, actualName)
+      toast.success(`Downloaded ${actualName}`)
+    } catch (error) {
+      toast.error(errorMessage(error))
+    }
+  },
+
+  setShortcutsOpen: (open) => set({ shortcutsOpen: open }),
 
   select: (collection, name) => set({ selection: { collection, name } }),
   clearSelection: () => set({ selection: null }),
@@ -1008,7 +1178,11 @@ export const useCamStore = create<CamState>((set, get) => ({
     if (get().backplotLoading === assetId) return
     set({ backplotLoading: assetId })
     try {
-      const result = await apiGet<GCodeBackplot>(`/assets/${assetId}/backplot`)
+      const result = await apiGetNegotiated<GCodeBackplot>(
+        `/assets/${assetId}/backplot`,
+        BINARY_MEDIA_TYPE,
+        decodeBackplotBinary,
+      )
       set((state) => ({
         backplots: { ...state.backplots, [assetId]: result },
         visibleBackplot: assetId,
@@ -1033,10 +1207,12 @@ export const useCamStore = create<CamState>((set, get) => ({
     const entries = await Promise.all(
       modelNames.map(async (name) => {
         try {
-          const geometry = await apiGet<GeometryPayload>(
+          const geometry = await apiGetNegotiated<GeometryPayload | GeometryJson>(
             `/projects/${projectId}/models/${encodeURIComponent(name)}/geometry`,
+            BINARY_MEDIA_TYPE,
+            decodeGeometryBinary,
           )
-          return [name, geometry] as const
+          return [name, normalizeGeometry(geometry)] as const
         } catch {
           return null
         }
@@ -1073,8 +1249,10 @@ export const useCamStore = create<CamState>((set, get) => ({
     const { projectId } = get()
     if (!projectId) return
     try {
-      const result = await apiGet<ToolpathResult>(
+      const result = await apiGetNegotiated<ToolpathResult>(
         `/projects/${projectId}/toolpaths/${encodeURIComponent(name)}/result`,
+        BINARY_MEDIA_TYPE,
+        decodeToolpathBinary,
       )
       set((state) => ({
         toolpathResults: { ...state.toolpathResults, [name]: result },
@@ -1313,8 +1491,10 @@ export const useCamStore = create<CamState>((set, get) => ({
     const projectId = get().projectId
     if (!projectId) return null
     try {
-      const result = await apiGet<SimulationResult | undefined>(
+      const result = await apiGetNegotiated<SimulationResult | undefined>(
         `/projects/${projectId}/toolpaths/${encodeURIComponent(toolpathName)}/simulation`,
+        BINARY_MEDIA_TYPE,
+        decodeSimulationBinary,
       )
       if (!result) return null
       set((state) => {

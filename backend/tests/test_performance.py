@@ -81,7 +81,7 @@ def test_geometry_cache_reuses_and_invalidates_project_models(client, tmp_path,
 
 def test_asset_geometry_gzip_and_invalidation(client, monkeypatch):
     asset = client.post("/api/assets", files={
-        "file": ("Box3.stl", (FIXTURES.parents[2] / "samples" / "Box3.stl").read_bytes(),
+        "file": ("Box3.stl", (FIXTURES.parents[2] / "examples" / "Box3.stl").read_bytes(),
                  "model/stl")}).json()
     monkeypatch.setattr(geometry_module, "GZIP_MIN_BYTES", 64)
     geometry_module.clear_geometry_cache()
@@ -89,7 +89,7 @@ def test_asset_geometry_gzip_and_invalidation(client, monkeypatch):
     gzipped = client.get(url, headers={"Accept-Encoding": "gzip"})
     assert gzipped.status_code == 200
     assert gzipped.headers.get("content-encoding") == "gzip"
-    assert gzipped.headers.get("vary") == "Accept-Encoding"
+    assert gzipped.headers.get("vary") == "Accept, Accept-Encoding"
     payload = gzipped.json()
     assert payload["kind"] == "trimesh"
     assert len(payload["triangles"]) == 128

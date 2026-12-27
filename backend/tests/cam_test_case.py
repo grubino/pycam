@@ -21,7 +21,7 @@ import unittest
 
 
 class PycamTestCase(unittest.TestCase):
-    """Base test case ported from legacy ``pycam/Test/__init__.py``."""
+    """Base test case ported from the original PyCAM test harness."""
 
     def _compare_vectors(self, v1, v2, max_deviance=0.000001):
         """ compare two vectors and return 'None' in case of success or an error message """

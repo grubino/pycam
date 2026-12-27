@@ -4,7 +4,7 @@ FastAPI backend + pure-Python CAM engine for the PyCAM web rebuild.
 
 ## Layout
 
-- `src/cam/engine/` — pure computational CAM engine ported from legacy PyCAM (`pycam/`),
+- `src/cam/engine/` — pure computational CAM engine ported from original PyCAM,
   with all GTK/OpenGL/event-bus coupling removed:
   - `geometry/` — points, lines, planes, triangles, polygons, `PolygonExtractor`,
     kd-trees, matrices, intersections, models (`Model`, `ContourModel`)
@@ -12,10 +12,10 @@ FastAPI backend + pure-Python CAM engine for the PyCAM web rebuild.
   - `toolpath/` — `Toolpath`/`Bounds`/steps/filters, motion grids (`MotionGrid`),
     support bridges (`SupportGrid`)
   - `generators/` — DropCutter (surface), PushCutter (slice + contour/waterline),
-    ContourFollow, EngraveCutter
-  - `processors/` — scanline → polygon processing (`ContourCutter`, `PolygonCutter`)
+    EngraveCutter
+  - `processors/` — scanline → polygon processing (`ContourCutter`)
   - `importers/` — STL (ascii/binary), DXF, SVG (direct)
-  - `exporters/` — GCode (`LinuxCNC` dialect), STL, SVG
+  - `exporters/` — GCode (`LinuxCNC`, `GRBL`, `Marlin` dialects) and STL
   - helpers: `parallel.py`, `progress.py`, `locations.py`, `units.py`, `iterators.py`, `log.py`
 - `src/cam/domain.py` — Pydantic project schema with collections `models`, `tools`,
   `materials`, `machines`, `processes`, `bounds`, `stock`, `tasks`, `toolpaths`,
@@ -39,8 +39,18 @@ FastAPI backend + pure-Python CAM engine for the PyCAM web rebuild.
   modal motion, XY arcs with I/J or R, units, incremental mode, dwells, tools,
   comments/checksums, warnings) emitting viewer/timeline moves and statistics
 - `src/cam/storage.py` — SQLite store (`projects`, `assets`, `jobs`, `toolpaths`,
-  `simulations`, `library_items`) plus a data directory for uploaded files,
-  generated toolpaths, simulations, exports and reports
+  `simulations`, `library_items`, `schema_migrations`) plus a data directory for
+  uploaded files, generated toolpaths, simulations, exports and reports;
+  includes consistent SQLite + file backups (`Store.backup_to` / `cam.backup`)
+- `src/cam/binary_transport.py` — versioned `PCBM` typed-array container and
+  encoders for geometry (trimesh/polygon), toolpaths, backplots and simulation
+  heights (content negotiation via `Accept: application/vnd.pycam.binary`)
+- `src/cam/config.py` — validated environment settings
+- `src/cam/locking.py` — single-writer data-directory lock
+- `src/cam/api/middleware.py` — optional auth gate, upload limits, security
+  headers, request IDs, structured request logging and optional CORS
+- `src/cam/api/auth.py` — optional `CAM_AUTH_TOKEN` session-cookie login
+- `src/cam/backup.py` — CLI backup (`python -m cam.backup`)
 - `src/cam/jobs.py` — job execution in spawned worker processes (or inline when
   `CAM_SYNC_JOBS=1`)
 - `src/cam/api/` — FastAPI routers (`assets`, `projects`, `toolpaths`, `exports`,
@@ -53,7 +63,8 @@ FastAPI backend + pure-Python CAM engine for the PyCAM web rebuild.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/health` | service status + version |
+| GET | `/api/health` / `/api/ready` | liveness status / database + data-dir readiness |
+| GET/POST/DELETE | `/api/auth/status`, `/api/auth/session` | optional token login/session status/logout |
 | GET | `/api/engine/info` | cutter shapes, strategies, importers, exporters |
 | POST | `/api/assets` | upload STL/DXF/SVG models or G-code (NC/NGC/GCODE/TAP) → metadata + bounds |
 | GET | `/api/assets/{id}` / `/api/assets` | asset metadata |
@@ -62,6 +73,7 @@ FastAPI backend + pure-Python CAM engine for the PyCAM web rebuild.
 | DELETE | `/api/assets/{id}` | delete asset |
 | GET | `/api/library` | built-in + custom machines/materials/processes/templates, operations |
 | POST/DELETE | `/api/library/{machines,materials,processes,templates}` | save/delete custom presets and project templates |
+| GET/POST | `/api/library/export`, `/api/library/import` | portable custom library JSON export/import (`skip`/`replace`/`rename`) |
 | GET/POST | `/api/projects` | list / create project (name + document, or built-in/custom `template`) |
 | GET | `/api/projects/{id}/export-yaml` | export project document as legacy-compatible YAML flow |
 | GET/PUT/DELETE | `/api/projects/{id}` | read / replace document (bumps revision) / delete |
@@ -323,6 +335,38 @@ records on startup.
   returns the combined kinematics timeline (tool changes counted, `tools` map
   with every tool's shape for playback markers).
 
+## Hardening, binary transport and job history
+
+- **Binary viewer transport**: geometry, toolpath result, G-code backplot and
+  stored simulation endpoints return a compact versioned typed-array container
+  (`PCBM`) when the client sends `Accept: application/vnd.pycam.binary`.
+  Metadata (bounds, stats, verification, timeline, etc.) stays JSON inside the
+  container; numeric buffers are little-endian `f32`/`u32`/`u8`. JSON remains
+  the default for API clients/tests; `CAM_BINARY_TRANSPORT=0` disables binary
+  responses. Geometry responses also support `ETag`/`If-None-Match` (304) and
+  gzip compression, with binary and JSON caches sharing the geometry cache.
+- **Optional auth**: setting `CAM_AUTH_TOKEN` protects all `/api/*` routes
+  except health/ready/auth endpoints. `POST /api/auth/session {"token": ...}`
+  sets an HttpOnly SameSite=Strict `pycam_session` cookie; WebSocket job events
+  require the same session. Responses include `X-Content-Type-Options`,
+  `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`,
+  `Content-Security-Policy: frame-ancestors 'none'`, `Cache-Control: no-store`
+  on API routes and `X-Request-ID`. Optional CORS allowlist via
+  `CAM_ALLOWED_ORIGINS`.
+- **Upload limits**: `CAM_MAX_UPLOAD_MB` (default 256) is enforced via
+  Content-Length middleware and streaming upload reads (HTTP 413).
+- **Data safety**: API startup acquires a data-directory `.lock` (second API
+  process fails fast); SQLite `schema_migrations` tracks the baseline schema
+  with pre-migration `.bak` backups for unversioned databases;
+  `Store.backup_to` / `python -m cam.backup` creates a consistent DB + files
+  backup. Job pruning/clear removes associated report files.
+- **Jobs API**: `GET /api/jobs?project_id=&limit=&offset=` paginates job
+  history; `POST /api/jobs/clear?project_id=` removes terminal jobs (and their
+  report files) for the UI history panel.
+- **Library portability**: `GET /api/library/export` returns custom items;
+  `POST /api/library/import` validates items and handles conflicts with
+  `skip` (default), `replace` or `rename`.
+
 ## Environment variables
 
 - `CAM_DATA_DIR` — data directory (default: `<repo>/data`)
@@ -331,6 +375,16 @@ records on startup.
 - `CAM_SYNC_JOBS=1` — run jobs inline instead of spawning worker processes (used by tests)
 - `CAM_GEOMETRY_CACHE_MB` — geometry response cache budget in MB (default `64`)
 - `CAM_GEOMETRY_GZIP=0` — disable gzip-compressed geometry responses (default on)
+- `CAM_BINARY_TRANSPORT=0` — disable binary typed-array viewer responses
+- `CAM_MAX_UPLOAD_MB` — maximum request/upload size in MB (default `256`)
+- `CAM_AUTH_TOKEN` — enable optional single-user token authentication
+- `CAM_COOKIE_SECURE=1` — mark the session cookie Secure (HTTPS deployments)
+- `CAM_ALLOWED_ORIGINS` — comma-separated CORS allowlist (empty = same-origin)
+- `CAM_FILE_ACCESS_ROOTS` — optional `os.pathsep`-separated allowlist for local
+  `file` model source paths (unset keeps local-checkout behaviour)
+- `CAM_JOB_RETENTION` — newest terminal job records kept on startup (default `200`)
+- `CAM_LOG_LEVEL` — `DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL` (default `INFO`)
+- `CAM_LOG_FORMAT` — `text` (default) or structured `json` request/app logs
 
 ## Development
 

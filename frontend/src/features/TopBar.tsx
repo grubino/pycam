@@ -6,6 +6,8 @@ import {
   Copy,
   Download,
   FileUp,
+  History,
+  Keyboard,
   Loader2,
   Play,
   Plus,
@@ -27,6 +29,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { JobHistoryPanel } from "@/features/JobHistoryPanel"
 import { NewProjectDialog } from "@/features/NewProjectDialog"
 import { SaveTemplateDialog } from "@/features/PresetDialogs"
 import { DeleteProjectDialog, UnsavedChangesDialog } from "@/features/ProjectDialogs"
@@ -63,6 +66,7 @@ export function TopBar() {
   const deleteProject = useCamStore((state) => state.deleteProject)
   const exportProjectYaml = useCamStore((state) => state.exportProjectYaml)
   const createProjectTemplate = useCamStore((state) => state.createProjectTemplate)
+  const setShortcutsOpen = useCamStore((state) => state.setShortcutsOpen)
   const generateToolpath = useCamStore((state) => state.generateToolpath)
   const generateTask = useCamStore((state) => state.generateTask)
   const cancelActiveJob = useCamStore((state) => state.cancelActiveJob)
@@ -80,6 +84,7 @@ export function TopBar() {
   const [exporting, setExporting] = useState(false)
   const [templateOpen, setTemplateOpen] = useState(false)
   const [templateSaving, setTemplateSaving] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
 
   const projectItems = projects.map((project) => ({ value: project.id, label: project.name }))
   const selectItems =
@@ -161,10 +166,14 @@ export function TopBar() {
     if (deleted) setDeleteOpen(false)
   }
 
-  const handleSaveTemplate = async (name: string, description: string) => {
+  const handleSaveTemplate = async (
+    name: string,
+    description: string,
+    includeModels: boolean,
+  ) => {
     if (templateSaving) return
     setTemplateSaving(true)
-    const saved = await createProjectTemplate(name, description)
+    const saved = await createProjectTemplate(name, description, { includeModels })
     setTemplateSaving(false)
     if (saved) setTemplateOpen(false)
   }
@@ -326,6 +335,25 @@ export function TopBar() {
         <Trash2 />
       </Button>
       <div className="flex-1" />
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        onClick={() => setHistoryOpen(true)}
+        disabled={!projectId}
+        title="Job history"
+        aria-label="Job history"
+      >
+        <History />
+      </Button>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        onClick={() => setShortcutsOpen(true)}
+        title="Keyboard shortcuts"
+        aria-label="Keyboard shortcuts"
+      >
+        <Keyboard />
+      </Button>
       {jobBusy && activeJob ? (
         <Button
           variant="outline"
@@ -390,9 +418,12 @@ export function TopBar() {
         onCancel={() => {
           if (!templateSaving) setTemplateOpen(false)
         }}
-        onSave={(name, description) => void handleSaveTemplate(name, description)}
+        onSave={(name, description, includeModels) =>
+          void handleSaveTemplate(name, description, includeModels)
+        }
       />
     ) : null}
+    <JobHistoryPanel open={historyOpen} onOpenChange={setHistoryOpen} />
     </>
   )
 }

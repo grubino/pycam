@@ -9,8 +9,10 @@ import uuid
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from starlette.concurrency import run_in_threadpool
 
-from cam.api.common import get_store
+from cam.api.common import (get_settings, get_store, negotiated_binary_response,
+                            read_upload_limited)
 from cam.api.geometry import describe_model, geometry_response
+from cam.binary_transport import encode_backplot
 from cam.engine.importers import detect_file_type
 from cam.errors import InvalidDataError
 from cam.gcode import (GCODE_EXTENSIONS, build_asset_backplot, parse_gcode_file,
@@ -60,7 +62,7 @@ def _process_uploaded_asset(store, filename, data):
 async def upload_asset(request: Request, file: UploadFile = File(...)):
     store = get_store(request)
     filename = os.path.basename(file.filename or "upload")
-    data = await file.read()
+    data = await read_upload_limited(file, get_settings(request).max_upload_bytes)
     if not data:
         raise HTTPException(status_code=400, detail="Empty file upload")
     return await run_in_threadpool(_process_uploaded_asset, store, filename, data)
@@ -92,7 +94,9 @@ def get_asset_geometry(asset_id: str, request: Request):
                                 detail="Stored asset file is not importable")
         return load_cached_model(asset["path"], lambda: detected.importer(detected.uri))
 
-    return geometry_response(key, load_model, request.headers.get("accept-encoding", ""))
+    return geometry_response(
+        key, load_model, request.headers.get("accept-encoding", ""),
+        request.headers.get("accept", ""), request.headers.get("if-none-match", ""))
 
 
 @router.get("/{asset_id}/backplot")
@@ -105,9 +109,10 @@ def get_asset_backplot(asset_id: str, request: Request):
     if asset["kind"] != "gcode":
         raise HTTPException(status_code=400, detail="Asset is not a G-code file")
     try:
-        return build_asset_backplot(asset)
+        payload = build_asset_backplot(asset)
     except InvalidDataError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    return negotiated_binary_response(payload, encode_backplot, request)
 
 
 @router.delete("/{asset_id}", status_code=204)

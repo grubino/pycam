@@ -26,6 +26,8 @@ If the API runs elsewhere, point the dev proxy at it:
 - `npm run dev` — Vite dev server with API proxy
 - `npm run build` — type-check (`tsc -b`) and production build to `dist/`
 - `npm run lint` — ESLint
+- `npm run test:e2e` — Playwright E2E suite (`e2e/`, starts a temporary backend on port 8010; build first)
+- `npm run test:e2e:ui` — Playwright UI mode
 
 ## Features
 
@@ -33,6 +35,17 @@ If the API runs elsewhere, point the dev proxy at it:
   machines, processes, bounds, stock, tasks, toolpaths, export settings,
   exports), inspector editors, top bar with project switcher / save / generate
   actions
+- Job history dialog (top bar history icon): recent generation/export/
+  simulation/report jobs with status, progress, timestamps, errors, cancel for
+  active jobs, report/export download links, refresh and clear-completed.
+- Library portability: **Export library** / **Import library** JSON buttons in
+  the New project dialog; optional preloaded library backup/restore.
+- Optional token login screen when the backend sets `CAM_AUTH_TOKEN`;
+  offline/backend-unreachable banner with retry; React error boundary; `?`
+  shortcut help dialog; aria-live job progress; linked labels on form fields.
+- Viewer payloads (geometry, toolpaths, backplots, simulation heights) are
+  fetched via typed-array binary transport when the server supports it, with
+  automatic JSON fallback.
 - Undo/redo history (up to 80 snapshots, rapid edits to the same field coalesced)
   with top bar Undo/Redo buttons and keyboard shortcuts: `Ctrl/Cmd+Z` undo,
   `Ctrl/Cmd+Shift+Z` or `Ctrl+Y` redo, `Ctrl/Cmd+S` save. Tooltips show the
@@ -125,10 +138,14 @@ If the API runs elsewhere, point the dev proxy at it:
   toolpath segment builder (`toolpathSegments.ts`)
 - `src/features/` — `TopBar`, `Sidebar`, `NewProjectDialog`, `ProjectDialogs`
   (unsaved-changes and delete confirmations), `PresetDialogs` (save preset,
-  save template, custom preset list), `defaults.ts` (new-item factories)
+  save template including optional models, custom preset list),
+  `JobHistoryPanel`, `ShortcutsDialog`, `defaults.ts` (new-item factories)
   and `inspector/` editors for each collection (incl. `MaterialEditor`,
   `MachineEditor`, `StockEditor`, `ProgramEditor`, `FeedsSpeedsAdvisor`,
   `SimulationPanel`)
+- `src/api/binary.ts` — `PCBM` binary container decoder and geometry/toolpath/
+  backplot/simulation adapters; `src/components/ErrorBoundary.tsx`
+- `e2e/` — Playwright specs, fixtures and server helper
 - `src/components/fields.tsx` — shadcn `Field`-based form controls
   (number/limit/percent/axis inputs, selects, switches, checklists)
 - `src/components/ui/` — shadcn/ui generated components (regenerate via CLI, avoid hand-editing)
